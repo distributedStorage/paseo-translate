@@ -13,7 +13,6 @@ import type {
 import {
   negotiateProviderCapabilities,
   requireProviderCapabilities,
-  type ProviderCommand,
   type ProviderConfigChanges,
   type ProviderConnection,
   type ProviderEvent,
@@ -65,6 +64,7 @@ import {
 } from "./question";
 import { ClaudeSubagentTracker, flattenSubagentItemForParent } from "./claude-subagents";
 import { ClaudeMessageInput } from "./claude-message-input";
+import { createClaudeCommandDiscovery, normalizeClaudeCommands } from "./claude-commands";
 import { ClaudeMessageStream } from "./claude-message-stream";
 import { ClaudeToolStream } from "./claude-tool-stream";
 import { assertClaudeMode, claudeModeCatalog, isClaudeMode } from "./claude-permission-modes";
@@ -102,6 +102,7 @@ export interface CommandInfoLike {
 /** Minimal SDK Query surface this provider uses; test fakes implement the same. */
 export interface ClaudeQueryHandle {
   interrupt(): Promise<unknown>;
+  close?(): void;
   cancelAsyncMessage?(uuid: string): Promise<boolean>;
   [Symbol.asyncIterator](): AsyncIterator<SDKMessage>;
   supportedModels?(): Promise<readonly ModelInfoLike[]>;
@@ -401,6 +402,7 @@ export function createTranslateClaudeProvider(deps: ClaudeProviderDeps): Provide
     translator,
     queryFactory,
     configUpdates: new ClaudeForkCoordinator(),
+    discoverCommands: createClaudeCommandDiscovery(queryFactory),
     catalogProbeTiming: deps.catalogProbeTiming ?? DEFAULT_CATALOG_PROBE_TIMING,
     resolveVersion: deps.resolveVersion ?? ((executable) => {
       const cached = versionCache.get(executable);
@@ -495,6 +497,7 @@ interface DispatchContext {
   sessions: Map<string, ClaudeSession>;
   translator: ReturnType<typeof createTranslator>;
   queryFactory: ClaudeQueryFactory;
+  discoverCommands: ReturnType<typeof createClaudeCommandDiscovery>;
   resolveVersion(executable: string | null): Promise<string | undefined>;
   forkClaudeSession: (
     sessionId: string,
@@ -991,9 +994,19 @@ async function openSession(
   if (configDirChanged && session.claudeSessionId !== null) {
     context.emit({ type: "session.persistence", sessionId: session.id, persistence: claudePersistence(session) });
   }
-  context.emit({ type: "session.commands", sessionId: session.id, commands: [{ name: "rewind",
-    description: "Rewind tracked files to a previous user message", argumentHint: "[user_message_uuid]" }] });
-  await replayHistory(session, input.history, context);
+  const { additionalDirectories } = resolveProviderOptions(session).spread;
+  const [commands] = await Promise.all([
+    context.discoverCommands({
+      cwd: session.config.cwd,
+      env: omitTranslationBridgeEnv(session.config.env),
+      executable,
+      model: session.desiredModel,
+      additionalDirectories,
+    }),
+    replayHistory(session, input.history, context),
+  ]);
+  if (session.closed) return;
+  context.emit({ type: "session.commands", sessionId: session.id, commands });
   // Paseo reads the draft's controls as soon as the session is ready.
   context.emit({
     type: "session.config",
@@ -1964,23 +1977,10 @@ async function publishCommands(session: ClaudeSession, context: DispatchContext)
     );
     if (session.closed) return;
     session.commandsPublished = true;
-    const seen = new Map<string, ProviderCommand>([["rewind", { name: "rewind", description: "Rewind tracked files to a previous user message", argumentHint: "[user_message_uuid]" }]]);
-    for (const command of commands) {
-      if (command === null || typeof command !== "object") continue;
-      const info = command as { name?: unknown; description?: unknown; argumentHint?: unknown };
-      if (typeof info.name !== "string" || info.name.length === 0 || seen.has(info.name)) continue;
-      seen.set(info.name, {
-        name: info.name,
-        description: typeof info.description === "string" ? info.description : "",
-        ...(typeof info.argumentHint === "string" && info.argumentHint.length > 0
-          ? { argumentHint: info.argumentHint }
-          : {}),
-      });
-    }
     context.emit({
       type: "session.commands",
       sessionId: session.id,
-      commands: [...seen.values()],
+      commands: normalizeClaudeCommands(commands),
     });
   } catch {
     // Retry on the next turn or init frame.

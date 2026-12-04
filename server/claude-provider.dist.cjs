@@ -35,7 +35,7 @@ __export(claude_provider_exports, {
   scanPathForClaude: () => scanPathForClaude
 });
 module.exports = __toCommonJS(claude_provider_exports);
-var import_node_crypto6 = require("node:crypto");
+var import_node_crypto7 = require("node:crypto");
 var import_node_fs5 = require("node:fs");
 var import_node_os4 = require("node:os");
 var import_node_path8 = __toESM(require("node:path"));
@@ -56721,6 +56721,109 @@ var ClaudeMessageInput = class {
   }
 };
 
+// server/claude-commands.ts
+var import_node_crypto5 = require("node:crypto");
+var PROBE_TIMEOUT_MS = 12e3;
+var EXIT_GRACE_MS = 6e4;
+var CACHE_TTL_MS = 6e4;
+var CACHE_LIMIT = 32;
+var ROOT_COMMANDS = /* @__PURE__ */ new Set([
+  "clear",
+  "compact",
+  "context",
+  "debug",
+  "extra-usage",
+  "heapdump",
+  "init",
+  "loop",
+  "schedule",
+  "usage"
+]);
+var REWIND = {
+  name: "rewind",
+  description: "Rewind tracked files to a previous user message",
+  argumentHint: "[user_message_uuid]",
+  kind: "command"
+};
+function normalizeClaudeCommands(commands) {
+  const seen = /* @__PURE__ */ new Map([[REWIND.name, REWIND]]);
+  for (const command of commands) {
+    if (!command || typeof command.name !== "string" || !command.name || command.name.startsWith("__") || seen.has(command.name)) continue;
+    seen.set(command.name, {
+      name: command.name,
+      description: typeof command.description === "string" ? command.description : "",
+      ...typeof command.argumentHint === "string" && command.argumentHint ? { argumentHint: command.argumentHint } : {},
+      kind: ROOT_COMMANDS.has(command.name) ? "command" : "skill"
+    });
+  }
+  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+function createClaudeCommandDiscovery(queryFactory) {
+  const cached2 = /* @__PURE__ */ new Map();
+  const pending = /* @__PURE__ */ new Map();
+  return (options) => {
+    const env = { ...process.env, ...options.env };
+    delete env.PASEO_AGENT_ID;
+    delete env.PASEO_AGENT_CWD;
+    const key = (0, import_node_crypto5.createHash)("sha256").update(JSON.stringify({
+      ...options,
+      env: Object.entries(env).sort(([a], [b]) => a.localeCompare(b))
+    })).digest("hex");
+    const hit = cached2.get(key);
+    if (hit && hit.until > Date.now()) return Promise.resolve(hit.commands);
+    cached2.delete(key);
+    const existing = pending.get(key);
+    if (existing) return existing;
+    const request = probeCommands(queryFactory, { ...options, env }).then((commands) => {
+      if (commands === null) return [REWIND];
+      if (cached2.size >= CACHE_LIMIT) cached2.delete(cached2.keys().next().value);
+      cached2.set(key, { until: Date.now() + CACHE_TTL_MS, commands });
+      return commands;
+    }).finally(() => pending.delete(key));
+    pending.set(key, request);
+    return request;
+  };
+}
+async function probeCommands(queryFactory, options) {
+  const input2 = new ClaudeMessageInput();
+  let timer;
+  try {
+    const query = queryFactory({ prompt: input2.iterable, options: {
+      cwd: options.cwd,
+      env: options.env,
+      model: options.model ?? void 0,
+      additionalDirectories: options.additionalDirectories,
+      pathToClaudeCodeExecutable: options.executable ?? void 0,
+      settingSources: ["user", "project", "local"],
+      settings: { disableAllHooks: true },
+      persistSession: false,
+      tools: [],
+      mcpServers: {},
+      strictMcpConfig: true,
+      permissionMode: "dontAsk"
+    } });
+    const ended = (async () => {
+      for await (const _3 of query) {
+      }
+    })().catch(() => void 0);
+    const closeTimer = setTimeout(() => query.close?.(), PROBE_TIMEOUT_MS + EXIT_GRACE_MS);
+    closeTimer.unref();
+    void ended.then(() => clearTimeout(closeTimer));
+    const commands = await Promise.race([
+      query.supportedCommands?.(),
+      new Promise((resolve7) => {
+        timer = setTimeout(() => resolve7(void 0), PROBE_TIMEOUT_MS);
+      })
+    ]);
+    return commands?.length ? normalizeClaudeCommands(commands) : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    input2.close();
+  }
+}
+
 // server/claude-permission-modes.ts
 var MODES = [
   { id: "plan", label: "Plan Mode", description: "Analyze the codebase without executing tools or edits" },
@@ -56754,7 +56857,7 @@ function isClaudeMode(mode) {
 }
 
 // server/image-output.ts
-var import_node_crypto5 = require("node:crypto");
+var import_node_crypto6 = require("node:crypto");
 var import_node_fs3 = require("node:fs");
 var import_node_os3 = __toESM(require("node:os"));
 var import_node_path6 = __toESM(require("node:path"));
@@ -56836,7 +56939,7 @@ function materializeImageOutput(data, mimeType) {
     return null;
   }
   if (bytes.length === 0) return null;
-  const hash2 = (0, import_node_crypto5.createHash)("sha256").update(bytes).digest("hex");
+  const hash2 = (0, import_node_crypto6.createHash)("sha256").update(bytes).digest("hex");
   const filePath = import_node_path6.default.join(attachmentDir(), `${hash2}.${extension}`);
   try {
     if (!(0, import_node_fs3.existsSync)(filePath)) (0, import_node_fs3.writeFileSync)(filePath, bytes, { mode: IMAGE_FILE_MODE });
@@ -57575,6 +57678,7 @@ function createTranslateClaudeProvider(deps) {
     translator,
     queryFactory,
     configUpdates: new ClaudeForkCoordinator(),
+    discoverCommands: createClaudeCommandDiscovery(queryFactory),
     catalogProbeTiming: deps.catalogProbeTiming ?? DEFAULT_CATALOG_PROBE_TIMING,
     resolveVersion: deps.resolveVersion ?? ((executable) => {
       const cached2 = versionCache.get(executable);
@@ -57770,7 +57874,7 @@ async function revertSession(input2, context) {
       sessionId: session.id,
       item: {
         type: "notification",
-        id: `rewind-${(0, import_node_crypto6.randomUUID)()}`,
+        id: `rewind-${(0, import_node_crypto7.randomUUID)()}`,
         level: "info",
         message: `Rewound ${input2.scope} to message ${messageId}.`
       }
@@ -58011,7 +58115,7 @@ async function openSession(input2, context, capabilities) {
       compact: async (guard) => {
         const reserve = async () => {
           if (!guard()) return false;
-          const uuid3 = (0, import_node_crypto6.randomUUID)();
+          const uuid3 = (0, import_node_crypto7.randomUUID)();
           session.cacheMaintenance = { uuid: uuid3, boundarySeen: false, sent: false };
           startAutonomousTurn(session, context.emit);
           if (session.closed || session.cacheMaintenance?.uuid !== uuid3 || !session.autonomous) return false;
@@ -58080,12 +58184,19 @@ async function openSession(input2, context, capabilities) {
   if (configDirChanged && session.claudeSessionId !== null) {
     context.emit({ type: "session.persistence", sessionId: session.id, persistence: claudePersistence(session) });
   }
-  context.emit({ type: "session.commands", sessionId: session.id, commands: [{
-    name: "rewind",
-    description: "Rewind tracked files to a previous user message",
-    argumentHint: "[user_message_uuid]"
-  }] });
-  await replayHistory(session, input2.history, context);
+  const { additionalDirectories } = resolveProviderOptions(session).spread;
+  const [commands] = await Promise.all([
+    context.discoverCommands({
+      cwd: session.config.cwd,
+      env: omitTranslationBridgeEnv(session.config.env),
+      executable,
+      model: session.desiredModel,
+      additionalDirectories
+    }),
+    replayHistory(session, input2.history, context)
+  ]);
+  if (session.closed) return;
+  context.emit({ type: "session.commands", sessionId: session.id, commands });
   context.emit({
     type: "session.config",
     sessionId: input2.sessionId,
@@ -58149,7 +58260,7 @@ async function replayHistory(session, history, context) {
     const providerId = `subagent:${session.id}:${child.canonicalId}`;
     const parentKnown = child.parentCanonicalId !== void 0 && replay.children.some((candidate) => candidate.canonicalId === child.parentCanonicalId);
     const parentProviderId = parentKnown ? `subagent:${session.id}:${child.parentCanonicalId}` : session.id;
-    const turnId = (0, import_node_crypto6.randomUUID)();
+    const turnId = (0, import_node_crypto7.randomUUID)();
     await emit({
       type: "session.opened",
       sessionId: providerId,
@@ -58373,8 +58484,8 @@ async function promptSession(input2, context) {
     const active2 = {
       kind: command === void 0 ? "prompt" : "rewind",
       clientMessageId: input2.prompt.clientMessageId,
-      turnId: (0, import_node_crypto6.randomUUID)(),
-      messageUuid: (0, import_node_crypto6.randomUUID)(),
+      turnId: (0, import_node_crypto7.randomUUID)(),
+      messageUuid: (0, import_node_crypto7.randomUUID)(),
       announced: false,
       sent: false
     };
@@ -58612,7 +58723,7 @@ async function steerSession(input2, context, session) {
     });
     return;
   }
-  const uuid3 = (0, import_node_crypto6.randomUUID)();
+  const uuid3 = (0, import_node_crypto7.randomUUID)();
   if (input2.prompt.clearPendingPermissions === true) session.permissionClearingEpoch += 1;
   session.pendingUserAnchors.push({
     uuid: uuid3,
@@ -58900,21 +59011,10 @@ async function publishCommands(session, context) {
     );
     if (session.closed) return;
     session.commandsPublished = true;
-    const seen = /* @__PURE__ */ new Map([["rewind", { name: "rewind", description: "Rewind tracked files to a previous user message", argumentHint: "[user_message_uuid]" }]]);
-    for (const command of commands) {
-      if (command === null || typeof command !== "object") continue;
-      const info = command;
-      if (typeof info.name !== "string" || info.name.length === 0 || seen.has(info.name)) continue;
-      seen.set(info.name, {
-        name: info.name,
-        description: typeof info.description === "string" ? info.description : "",
-        ...typeof info.argumentHint === "string" && info.argumentHint.length > 0 ? { argumentHint: info.argumentHint } : {}
-      });
-    }
     context.emit({
       type: "session.commands",
       sessionId: session.id,
-      commands: [...seen.values()]
+      commands: normalizeClaudeCommands(commands)
     });
   } catch {
   }
@@ -59603,7 +59703,7 @@ function finishDeadQuery(session, message, emit) {
 }
 function startAutonomousTurn(session, emit) {
   if (session.autonomous !== null) return;
-  const turnId = (0, import_node_crypto6.randomUUID)();
+  const turnId = (0, import_node_crypto7.randomUUID)();
   session.autonomous = { turnId };
   emit({ type: "session.turn", sessionId: session.id, turnId, state: "started" });
 }
