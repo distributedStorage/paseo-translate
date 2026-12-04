@@ -994,18 +994,24 @@ async function openSession(
   if (configDirChanged && session.claudeSessionId !== null) {
     context.emit({ type: "session.persistence", sessionId: session.id, persistence: claudePersistence(session) });
   }
-  const { additionalDirectories } = resolveProviderOptions(session).spread;
+  const { spread, settings } = resolveProviderOptions(session);
+  const enabledPlugins = settings.enabledPlugins;
   const [commands] = await Promise.all([
     context.discoverCommands({
       cwd: session.config.cwd,
       env: omitTranslationBridgeEnv(session.config.env),
       executable,
       model: session.desiredModel,
-      additionalDirectories,
+      additionalDirectories: spread.additionalDirectories,
+      pluginDir: spread.extraArgs?.["plugin-dir"] ?? undefined,
+      enabledPlugins: enabledPlugins && typeof enabledPlugins === "object" && !Array.isArray(enabledPlugins)
+        ? Object.fromEntries(Object.entries(enabledPlugins).filter(([, enabled]) =>
+          typeof enabled === "boolean" || (enabled !== null && typeof enabled === "object")))
+        : undefined,
     }),
     replayHistory(session, input.history, context),
   ]);
-  if (session.closed) return;
+  if (session.closed) throw new Error("Claude session closed while discovering commands");
   context.emit({ type: "session.commands", sessionId: session.id, commands });
   // Paseo reads the draft's controls as soon as the session is ready.
   context.emit({
