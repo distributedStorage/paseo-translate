@@ -454,13 +454,13 @@ describe("translate claude provider", () => {
   it("uses the owning Claude session across bridged agent ids and reopens", async () => {
     const context = createTranslationContextManager({ loadConfig: async () => values, sweepIntervalMs: 0 });
     const http = vi.fn(translatingFetch());
-    const { fake, events, send, registration } = await createHarness(undefined, undefined, undefined, context, undefined, http);
+    const { fake, events, send, registration } = await createHarness({ claudePromptTranslationOptIn: true }, undefined, undefined, context, undefined, http);
     fake.use(async function* () { yield resultSuccess("main", "ok"); });
     try {
       for (const sessionId of ["first", "second"]) {
         const cwd = pathP.join(osP.tmpdir(), sessionId);
         await send({ ...openInput, sessionId, config: {
-          ...openInput.config, cwd, env: { [TRANSLATE_AGENT_ID_ENV]: "stable-agent" },
+          ...openInput.config, cwd, env: { [TRANSLATE_AGENT_ID_ENV]: "stable-agent", OTHER_API_KEY: "private" },
           providerOptions: { allowedTools: ["Bash"], extraArgs: { "plugin-dir": "untrusted" },
             settings: { env: { ANTHROPIC_BASE_URL: "https://gateway.example", ANTHROPIC_API_KEY: "test" },
               hooks: { PreToolUse: [] } } },
@@ -468,13 +468,15 @@ describe("translate claude provider", () => {
         await send({ ...promptInput(`Hello ${sessionId}`), sessionId });
         await waitFor(events, (event) => event.type === "session.turn" && event.sessionId === sessionId && event.state === "completed");
         const hidden = fake.state.hiddenOptions.at(-1);
-        expect(hidden).toMatchObject({ cwd, tools: [], strictMcpConfig: true, persistSession: false,
+        expect(hidden).toMatchObject({ cwd: osP.tmpdir(), tools: [], skills: [], mcpServers: {}, settingSources: [], strictMcpConfig: true, persistSession: false,
           settings: { disableAllHooks: true }, permissionMode: "dontAsk" });
         expect(hidden?.settings).toEqual({
           env: { ANTHROPIC_BASE_URL: "https://gateway.example", ANTHROPIC_API_KEY: "test" },
           disableAllHooks: true,
         });
         expect(hidden?.systemPrompt).toBeTruthy();
+        expect(hidden?.env?.OTHER_API_KEY).toBeUndefined();
+        expect(await hidden?.canUseTool?.("Bash", {}, {} as never)).toMatchObject({ behavior: "deny" });
         expect(hidden?.allowedTools).toBeUndefined();
         expect(hidden?.extraArgs).toBeUndefined();
         expect(hidden?.env?.[TRANSLATE_AGENT_ID_ENV]).toBeUndefined();
@@ -490,7 +492,7 @@ describe("translate claude provider", () => {
   it("stops a hidden translation without sending the canceled prompt to HTTP or the main query", async () => {
     const context = createTranslationContextManager({ loadConfig: async () => values, sweepIntervalMs: 0 });
     const http = vi.fn(translatingFetch());
-    const { fake, events, send, registration } = await createHarness(undefined, undefined, undefined, context, undefined, http);
+    const { fake, events, send, registration } = await createHarness({ claudePromptTranslationOptIn: true }, undefined, undefined, context, undefined, http);
     fake.state.blockHidden = true;
     fake.use(async function* () { yield resultSuccess("main", "ok"); });
     try {
@@ -509,10 +511,53 @@ describe("translate claude provider", () => {
     } finally { await registration.close(); }
   });
 
-  it.each([false, true])("uses HTTP once when hidden translation is disabled or fails (enabled=%s)", async (enabled) => {
+  it("does not submit a hidden translation or retry via HTTP after the session closes", async () => {
     const context = createTranslationContextManager({ loadConfig: async () => values, sweepIntervalMs: 0 });
     const http = vi.fn(translatingFetch());
-    const { fake, events, send, registration } = await createHarness({ useClaudeHiddenTranslation: enabled },
+    const { fake, send, registration } = await createHarness({ claudePromptTranslationOptIn: true },
+      undefined, undefined, context, undefined, http);
+    fake.state.blockHidden = true;
+    try {
+      await send(openInput);
+      const pending = send(promptInput("Close me"));
+      await vi.waitFor(() => expect(fake.state.hiddenOptions).toHaveLength(1));
+      await send({ type: "session.close", requestId: "close", sessionId: "s" });
+      await pending;
+      expect(fake.state.hiddenOptions[0].abortController?.signal.aborted).toBe(true);
+      expect(http).not.toHaveBeenCalled();
+      expect(fake.state.received).toHaveLength(0);
+    } finally { await registration.close(); }
+  });
+
+  it.each(["project", "local", "helper", "unresolved"] as const)(
+    "uses only the HTTP translator if account isolation is uncertain (%s)", async (source) => {
+      const context = createTranslationContextManager({ loadConfig: async () => values, sweepIntervalMs: 0 });
+      const http = vi.fn(translatingFetch());
+      const { fake, events, send, registration } = await createHarness({ claudePromptTranslationOptIn: true },
+        undefined, undefined, context, undefined, http);
+      fake.use(async function* () { yield resultSuccess("main", "ok"); });
+      try {
+        await send(openInput);
+        if (source === "unresolved") vi.mocked(resolveSettings).mockRejectedValueOnce(new Error("settings unavailable"));
+        else if (source === "helper") vi.mocked(resolveSettings).mockResolvedValueOnce({
+          effective: { apiKeyHelper: "do-not-run" }, provenance: {}, sources: [],
+        });
+        else vi.mocked(resolveSettings).mockResolvedValueOnce({
+          effective: {}, provenance: {}, sources: [{ source, settings: { env: { ANTHROPIC_BASE_URL: "https://project.example" } } }],
+        });
+        await send(promptInput("Hello"));
+        await waitFor(events, (event) => event.type === "session.turn" && event.state === "completed");
+        expect(fake.state.hiddenOptions).toHaveLength(0);
+        expect(http).toHaveBeenCalledTimes(1);
+        expect(fake.state.received[0].message.content).toEqual([{ type: "text", text: "DE(Hello)" }]);
+      } finally { await registration.close(); }
+    },
+  );
+
+  it.each([undefined, false, true])("uses HTTP once when hidden translation is disabled or fails (enabled=%s)", async (enabled) => {
+    const context = createTranslationContextManager({ loadConfig: async () => values, sweepIntervalMs: 0 });
+    const http = vi.fn(translatingFetch());
+    const { fake, events, send, registration } = await createHarness({ claudePromptTranslationOptIn: enabled },
       undefined, undefined, context, undefined, http);
     fake.state.failHidden = true;
     fake.use(async function* () { yield resultSuccess("main", "ok"); });

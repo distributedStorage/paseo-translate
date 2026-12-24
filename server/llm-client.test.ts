@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { completeStreamFirst, createLlmClient, isTranslationCanceled } from "./llm-client";
+import { completeStreamFirst, createLlmClient, EndpointUnavailable, InvalidCompletionError, isTranslationCanceled } from "./llm-client";
 import { setDiagnosticSink } from "./memory-probe";
 
 const ENDPOINT_MAX_BYTES = 8 * 1024 * 1024;
@@ -157,13 +157,13 @@ describe("translation endpoint client", () => {
     expect((calls[0].init.headers as Record<string, string>).authorization).toBeUndefined();
   });
 
-  it("fails with the HTTP status and a body excerpt on error responses", async () => {
+  it("reports HTTP status without echoing sensitive response bodies", async () => {
     const client = createLlmClient(
       { baseUrl: "https://llm.example/v1", apiKey: "k", model: "mt", timeoutMs: 5_000, protocol: "chat-completions" },
       { fetchFn: capturingFetch([], () => jsonResponse({ error: "quota exceeded" }, 429)) },
     );
     await expect(client.complete([{ role: "user", content: "x" }])).rejects.toThrow(
-      /HTTP 429.*quota exceeded/,
+      /HTTP 429$/,
     );
   });
 
@@ -181,7 +181,7 @@ describe("translation endpoint client", () => {
     );
   });
 
-  it("wraps network failures with the endpoint URL", async () => {
+  it("keeps the network code without echoing a URL or credentials", async () => {
     const client = createLlmClient(
       { baseUrl: "https://llm.example/v1", apiKey: "k", model: "mt", timeoutMs: 5_000, protocol: "chat-completions" },
       {
@@ -191,7 +191,7 @@ describe("translation endpoint client", () => {
       },
     );
     await expect(client.complete([{ role: "user", content: "x" }])).rejects.toThrow(
-      /Translation endpoint request failed after 5000ms \(https:\/\/llm\.example\/v1\/chat\/completions\): ECONNREFUSED/,
+      /Translation endpoint request failed: ECONNREFUSED/,
     );
   });
 });
@@ -265,7 +265,7 @@ describe("translation endpoint streaming", () => {
       },
     );
     await expect(client.stream([{ role: "user", content: "x" }], () => {})).rejects.toThrow(
-      /unexpected response.*Bad Gateway/,
+      /unexpected response$/,
     );
   });
 
@@ -315,7 +315,7 @@ describe("translation endpoint streaming", () => {
         fetchFn: capturingFetch([], () =>
           sseResponse([
             `data: ${JSON.stringify({ choices: [{ delta: { content: "Hallo" } }] })}\n\n`,
-            `data: ${JSON.stringify({ choices: [{ delta: { content: " Welt" } }] })}\n`,
+            `data: ${JSON.stringify({ choices: [{ delta: { content: " Welt" }, finish_reason: "stop" }] })}\n`,
           ]),
         ),
       },
@@ -361,7 +361,7 @@ describe("endpoint resource bounds", () => {
     );
   });
 
-  it("yields on small chunks and cancels a capped stream before fallback", async () => {
+  it("yields on small chunks and cancels a capped stream without replay", async () => {
     const encoder = new TextEncoder();
     const frame = "data: {}\n\n".repeat(1_000);
     let calls = 0;
@@ -392,8 +392,8 @@ describe("endpoint resource bounds", () => {
     const client = createLlmClient(config, { fetchFn });
     const pending = completeStreamFirst(client, messages);
     setImmediate(() => { checkPhaseTurns += 1; });
-    await expect(pending).resolves.toBe("fallback");
-    expect(calls).toBe(2);
+    await expect(pending).rejects.toThrow("stream exceeded");
+    expect(calls).toBe(1);
     expect(cancels).toBe(1);
     expect(checkPhaseTurns).toBeGreaterThan(0);
   });
@@ -405,7 +405,7 @@ describe("endpoint resource bounds", () => {
     const reader = {
       read: async () => ({
         done: true,
-        value: encoder.encode(`${sseData("ok")}${"data: {}\n\n".repeat(2_048)}`),
+        value: encoder.encode(`${sseData("ok")}${"data: {}\n\n".repeat(2_048)}data: [DONE]\n\n`),
       }),
       releaseLock() {
         releases += 1;
@@ -708,6 +708,7 @@ describe("stream timeout and cancellation", () => {
             controller.enqueue(encoder.encode(sseData(chunk)));
           }
           signal?.removeEventListener("abort", onAbort);
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
           controller.close();
         },
       });
@@ -864,4 +865,90 @@ describe("stream diagnostics", () => {
       logSpy.mockRestore();
     }
   });
+});
+
+describe("completion integrity and endpoint errors", () => {
+  const config = {
+    baseUrl: "https://llm.example/v1", model: "mt", apiKey: "secret-value",
+    timeoutMs: 5_000, protocol: "responses" as const,
+  };
+  const partial = 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n';
+
+  it.each(["response.failed", "response.incomplete", "error"])("rejects %s after partial text", async type => {
+    const calls: CapturedCall[] = [];
+    const client = createLlmClient(config, { fetchFn: capturingFetch(calls, () =>
+      sseResponse([partial, `event: ${type}\ndata: {}\n\ndata: [DONE]\n\n`])) });
+    const delta = vi.fn();
+    await expect(completeStreamFirst(client, [], delta)).rejects.toBeInstanceOf(InvalidCompletionError);
+    expect(delta).toHaveBeenCalledWith("partial");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("rejects EOF without a terminal event even after receiving text", async () => {
+    const client = createLlmClient(config, { fetchFn: capturingFetch([], () => sseResponse([partial])) });
+    await expect(client.stream([], vi.fn())).rejects.toBeInstanceOf(EndpointUnavailable);
+  });
+
+  it.each(["length", "content_filter", "tool_calls"])("rejects Chat finish_reason %s", async reason => {
+    const client = createLlmClient({ ...config, protocol: "chat-completions" }, {
+      fetchFn: capturingFetch([], () => sseResponse([sseData("partial"),
+        `data: ${JSON.stringify({ choices: [{ finish_reason: reason }] })}\n\ndata: [DONE]\n\n`])),
+    });
+    await expect(completeStreamFirst(client, [])).rejects.toBeInstanceOf(InvalidCompletionError);
+  });
+
+  it.each(["failed", "incomplete", "in_progress"])("rejects %s JSON even when output_text is present", async status => {
+    const client = createLlmClient(config, { fetchFn: capturingFetch([], () => jsonResponse({
+      status, output: [{ type: "message", content: [{ type: "output_text", text: "partial" }] }],
+    })) });
+    await expect(client.complete([])).rejects.toBeInstanceOf(InvalidCompletionError);
+  });
+
+  it.each([400, 403, 200])("classifies Google RPC quota errors returned with HTTP %i", async status => {
+    const client = createLlmClient({ ...config, protocol: "chat-completions" }, {
+      fetchFn: capturingFetch([], () => jsonResponse([{ error: {
+        code: status, status: "RESOURCE_EXHAUSTED", message: "secret-value",
+      } }], status)),
+    });
+    await expect(client.complete([])).rejects.toMatchObject({ name: "EndpointUnavailable", reason: "quota exceeded" });
+  });
+
+  it("recognizes quota failure on an open Responses stream", async () => {
+    const client = createLlmClient(config, { fetchFn: capturingFetch([], () => sseResponse([
+      'data: {"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}\n\n',
+    ])) });
+    await expect(client.stream([], vi.fn())).rejects.toMatchObject({ name: "EndpointUnavailable", reason: "quota exceeded" });
+  });
+
+  it.each(["{}", "bad json"])("never retries malformed HTTP 200 (%s) as unary", async body => {
+    const calls: CapturedCall[] = [];
+    const client = createLlmClient(config, { fetchFn: capturingFetch(calls, () => new Response(body)) });
+    await expect(completeStreamFirst(client, [])).rejects.toBeInstanceOf(InvalidCompletionError);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("does not expose echoed credentials or propagate request data on redirects", async () => {
+    const calls: CapturedCall[] = [];
+    const client = createLlmClient(config, { fetchFn: capturingFetch(calls, () =>
+      jsonResponse({ error: { message: "invalid api key secret-value" } }, 401)) });
+    await expect(completeStreamFirst(client, [])).rejects.toThrow(/^Translation endpoint returned HTTP 401$/);
+    expect(calls[0].init.redirect).toBe("manual");
+  });
+
+  it("does not start a request once its deadline has elapsed", async () => {
+    const fetchFn = vi.fn<typeof fetch>();
+    await expect(createLlmClient(config, { fetchFn }).complete([], { deadline: Date.now() - 1 }))
+      .rejects.toMatchObject({ name: "EndpointUnavailable", reason: "timeout" });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+it("does not replay a 400 merely because a gateway echoed the stream flag", async () => {
+  const calls: CapturedCall[] = [];
+  const client = createLlmClient({
+    baseUrl: "https://llm.example/v1", apiKey: "k", model: "mt", timeoutMs: 5_000, protocol: "responses",
+  }, { fetchFn: capturingFetch(calls, () =>
+    jsonResponse({ error: { message: "bad input", request: { stream: true } } }, 400)) });
+  await expect(completeStreamFirst(client, [])).rejects.toThrow("HTTP 400");
+  expect(calls).toHaveLength(1);
 });

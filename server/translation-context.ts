@@ -53,6 +53,7 @@ export interface TranslationContextManagerDeps {
 }
 
 interface ScopeState {
+  claudeScope?: boolean;
   memory: string;
   turns: Record<TranslateDirection, TranslationTurn[]>;
   /** Sum of kept turn text lengths across both directions. */
@@ -197,6 +198,7 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
     try {
       const client = createTranslationClient(
         {
+          allowLegacyEof: !state.claudeScope,
           baseUrl: values.endpointBaseUrl,
           apiKey: values.endpointApiKey,
           model: values.endpointModel,
@@ -208,7 +210,7 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
             ? { promptCacheKey: deps.promptCacheKeys.resolve(scopeKey).key }
             : {}),
         },
-        deps.allowFallback?.(scopeKey) ? values.fallbackEndpoints : undefined,
+        state.claudeScope ? values.fallbackEndpoints : undefined,
         { fetchFn: deps.fetchFn },
       );
       // Revision captured before the endpoint await: a record() landing
@@ -216,7 +218,7 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
       // scope must stay dirty and re-arm the idle policy instead of going
       // clean with a stale memory.
       const revision = nextSequence;
-      const memory = await completeStreamFirst(client, buildCompactionMessages(state, values));
+      const memory = await completeStreamFirst(client, buildCompactionMessages(state, values), undefined, { buffered: true });
       const trimmed = memory.trim();
       if (trimmed.length === 0) return;
       state.memory = trimmed.slice(0, CONTEXT_MEMORY_LIMIT);
@@ -312,6 +314,9 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
       nextSequence += 1;
       state.turns[direction].push(turn);
       state.chars += user.length + assistant.length;
+      // A later close or history-cache eviction must not change the owner
+      // of a pending compaction. Credentials are always loaded at execution.
+      state.claudeScope = deps.allowFallback?.(scopeKey);
       state.dirty = true;
       state.lastActivityAt = now();
     },

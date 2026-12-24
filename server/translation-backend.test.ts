@@ -93,3 +93,83 @@ describe("translation backend contract", () => {
     await expect(backend.complete({ client: {} as never, messages: [], signal: new AbortController().signal })).rejects.toThrow("tool");
   });
 });
+
+describe("prompt deadlines", () => {
+  it("leaves time for the backup after a stuck hidden query and primary", async () => {
+    const { createTranslationClient } = await import("./translation-fallback");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const backend = createHttpTranslationBackend();
+      backend.complete = () => new Promise(() => {});
+      const fetchFn = vi.fn<typeof fetch>()
+        .mockImplementationOnce(async (_, init) => new Promise((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("timeout")));
+        }))
+        .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "finished" } }] }));
+      const primary = { baseUrl: "https://a.example", model: "a", apiKey: "", protocol: "responses" as const, timeoutMs: 3000 };
+      const backup = { baseUrl: "https://b.example", model: "b", apiKey: "", protocol: "chat-completions" as const };
+      const client = createTranslationClient(primary, [backup], { fetchFn });
+      const result = completeWithHiddenBackend(backend, {
+        messages: [], signal: new AbortController().signal, client,
+      }, 3000, Date.now() + 6000);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(fetchFn.mock.calls[1]?.[0]).toBe("https://b.example/chat/completions");
+      await expect(result).resolves.toBe("finished");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("never bills HTTP on a hidden-session cancellation or a stopped prompt", async () => {
+    const backend = createHttpTranslationBackend();
+    const controller = new AbortController();
+    const complete = vi.fn();
+    const request = { messages: [], client: { complete } as never, signal: controller.signal };
+    backend.complete = async () => {
+      throw Object.assign(new Error("closed"), { name: "LlmRequestCanceledError" });
+    };
+    await expect(completeWithHiddenBackend(backend, request, 3000)).rejects.toThrow("closed");
+    backend.complete = () => new Promise(() => {});
+    const task = completeWithHiddenBackend(backend, request, 3000);
+    controller.abort();
+    await expect(task).rejects.toThrow("canceled");
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("does not fall through to HTTP when a session closes on an unresponsive SDK", async () => {
+    const backend = createClaudeHiddenTranslationBackend({
+      optionsFactory: () => ({}),
+      queryFactory: () => ({
+        async *[Symbol.asyncIterator]() { await new Promise(() => {}); },
+      }),
+    });
+    const complete = vi.fn();
+    const task = completeWithHiddenBackend(backend, {
+      messages: [], signal: new AbortController().signal, client: { complete } as never,
+    }, 3000);
+    await backend.close();
+    await expect(task).rejects.toThrow("canceled");
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("bounds an unresponsive hidden recovery by the remaining joining budget", async () => {
+    vi.useFakeTimers();
+    try {
+      const backend = createHttpTranslationBackend();
+      let active: AbortSignal | undefined;
+      backend.complete = ({ signal }) => {
+        active = signal;
+        return new Promise(() => {});
+      };
+      const complete = vi.fn();
+      const task = completeWithHiddenBackend(backend, {
+        messages: [], signal: new AbortController().signal, client: { complete } as never,
+      }, 3000, Date.now() + 200, true);
+      const failed = expect(task).rejects.toThrow("timed out");
+      await vi.advanceTimersByTimeAsync(200);
+      await failed;
+      expect(active?.aborted).toBe(true);
+      expect(complete).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+});

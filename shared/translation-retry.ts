@@ -62,6 +62,7 @@ export function classifyTranslationError(error: unknown): TranslationErrorKind {
   const message = error instanceof Error ? error.message : String(error);
   if (message.includes(TRANSLATION_BUSY_MESSAGE)) return "busy";
   if (
+    message.includes("Invalid translation response:") ||
     message.startsWith(TRANSLATION_LIMIT_REFUSAL_PREFIX) ||
     NOT_CONFIGURED_MARKERS.some((marker) => message.includes(marker)) ||
     isPermanentTranslationHttpRefusal(error)

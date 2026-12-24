@@ -37,8 +37,8 @@ __export(claude_provider_exports, {
 module.exports = __toCommonJS(claude_provider_exports);
 var import_node_crypto7 = require("node:crypto");
 var import_node_fs5 = require("node:fs");
-var import_node_os4 = require("node:os");
-var import_node_path8 = __toESM(require("node:path"));
+var import_node_os5 = require("node:os");
+var import_node_path9 = __toESM(require("node:path"));
 var import_server = require("@getpaseo/plugin/server");
 
 // node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs
@@ -33291,15 +33291,6 @@ var import_node_crypto3 = require("node:crypto");
 // shared/translation-retry.ts
 var TRANSLATION_ROUTE_FAILED = "Translation endpoints unavailable";
 var TRANSLATION_BUSY_MESSAGE = "Translation is busy; try again in a moment";
-function isPermanentTranslationHttpRefusal(error51) {
-  const message = error51 instanceof Error ? error51.message : String(error51);
-  const status = /\bHTTP (\d{3})\b/.exec(message)?.[1];
-  if (status === void 0) return false;
-  const code = Number(status);
-  if (code < 400 || code > 499 || code === 408 || code === 429) return false;
-  if (code === 400 || code === 422) return !/stream/i.test(message);
-  return true;
-}
 
 // server/memory-probe.ts
 var MEGABYTE = 1024 * 1024;
@@ -33374,36 +33365,111 @@ function isTranslationCanceled(error51) {
   return error51 instanceof LlmRequestCanceledError || error51 instanceof Error && error51.name === "LlmRequestCanceledError";
 }
 var EndpointUnavailable = class extends Error {
-  constructor(message, reason, cause) {
-    super(message, { cause });
+  constructor(message, reason) {
+    super(message);
     this.reason = reason;
+    this.name = "EndpointUnavailable";
   }
 };
-function httpError(status, body, message) {
+var StreamRefusedError = class extends Error {
+  constructor() {
+    super(...arguments);
+    this.name = "StreamRefusedError";
+  }
+};
+var InvalidCompletionError = class extends Error {
+  constructor(message) {
+    super("Invalid translation response: " + message);
+    this.name = "InvalidCompletionError";
+  }
+};
+function fields(value) {
+  return value && typeof value === "object" ? value : {};
+}
+function failureReason(value) {
+  const payload = fields(Array.isArray(value) ? value[0] : value);
+  const error51 = fields(fields(payload.response).error ?? payload.error ?? payload);
+  for (const code of [error51.code, error51.status, error51.type]) {
+    switch (code) {
+      case "insufficient_quota":
+      case "billing_hard_limit_reached":
+      case "insufficient_balance":
+      case "RESOURCE_EXHAUSTED":
+      case "rate_limit_exceeded":
+      case 402:
+      case 429:
+        return "quota exceeded";
+      case "UNAVAILABLE":
+      case "DEADLINE_EXCEEDED":
+      case "server_error":
+      case 408:
+      case 500:
+      case 502:
+      case 503:
+      case 504:
+        return "service unavailable";
+    }
+  }
+  return void 0;
+}
+function httpError(status, body, stream = false) {
+  const message = `Translation endpoint returned HTTP ${status}`;
   if (status === 402 || status === 408 || status === 429 || status >= 500) {
     return new EndpointUnavailable(message, `HTTP ${status}`);
   }
-  if (status === 400 || status === 403) {
+  if (status === 400 || status === 403 || status === 422) {
+    let reason;
     try {
-      const code = JSON.parse(body)?.error?.code;
-      if (["insufficient_quota", "billing_hard_limit_reached", "insufficient_balance"].includes(code)) {
-        return new EndpointUnavailable(message, "billing");
-      }
+      reason = failureReason(JSON.parse(body));
     } catch {
+    }
+    if (reason) return new EndpointUnavailable(message, reason);
+    if (stream && status !== 403 && /\bstream(?:ing)?\b/i.test(body) && /unsupported|not (?:supported|allowed|permitted)|does not support|unknown (?:field|parameter)|must be false|disabled/i.test(body)) {
+      return new StreamRefusedError(`Translation endpoint refused the stream (HTTP ${status})`);
     }
   }
   return new Error(message);
 }
+function validatePayload(value, event) {
+  const payload = fields(Array.isArray(value) ? value[0] : value);
+  const response = fields(payload.response ?? payload);
+  const finish = Array.isArray(payload.choices) ? payload.choices[0]?.finish_reason : void 0;
+  const failed = event === "error" || event === "response.failed" || event === "response.incomplete" || event === "response.cancelled" || response.error || payload.error || response.incomplete_details || response.status === "failed" || response.status === "incomplete" || response.status === "cancelled" || finish != null && finish !== "stop";
+  if (!failed) return;
+  const reason = failureReason(value);
+  if (reason) throw new EndpointUnavailable("Translation endpoint reported " + reason, reason);
+  throw new InvalidCompletionError("endpoint reported an unsuccessful completion");
+}
+function parseCompletion(protocol, body) {
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    throw new InvalidCompletionError("unexpected response");
+  }
+  validatePayload(parsed, String(fields(parsed).type));
+  if (protocol === "responses" && fields(parsed).status != null && fields(parsed).status !== "completed") {
+    throw new InvalidCompletionError("response did not complete");
+  }
+  const content = readResponseText(protocol, parsed);
+  if (typeof content !== "string" || content.trim().length === 0) {
+    throw new InvalidCompletionError("no message text");
+  }
+  return content;
+}
 function createLlmClient(config2, options = {}) {
   const fetchFn = options.fetchFn ?? fetch;
-  async function postCompletions(messages, stream, signal) {
+  async function postCompletions(messages, stream, request) {
+    const signal = request?.signal;
     if (signal?.aborted) throw new LlmRequestCanceledError();
-    const path3 = config2.protocol === "responses" ? "/responses" : "/chat/completions";
-    const url2 = `${config2.baseUrl.replace(/\/+$/, "")}${path3}`;
+    const remaining = (request?.deadline ?? Infinity) - Date.now();
+    if (remaining <= 0) throw new EndpointUnavailable("Translation deadline reached", "timeout");
+    const path4 = config2.protocol === "responses" ? "/responses" : "/chat/completions";
+    const url2 = `${config2.baseUrl.replace(/\/+$/, "")}${path4}`;
     const headers = { "content-type": "application/json" };
     if (config2.apiKey.length > 0) headers.authorization = `Bearer ${config2.apiKey}`;
     const controller = new AbortController();
-    let timer = setTimeout(() => controller.abort(), config2.timeoutMs);
+    let timer = setTimeout(() => controller.abort(), Math.min(config2.timeoutMs, remaining));
     const onCallerAbort = () => controller.abort();
     signal?.addEventListener("abort", onCallerAbort, { once: true });
     const release = () => {
@@ -33412,7 +33478,8 @@ function createLlmClient(config2, options = {}) {
     };
     const touch = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => controller.abort(), config2.streamIdleMs ?? config2.timeoutMs);
+      const budget = request?.buffered ? (request.deadline ?? Infinity) - Date.now() : Infinity;
+      timer = setTimeout(() => controller.abort(), Math.min(config2.timeoutMs, budget));
     };
     try {
       const body = config2.protocol === "responses" ? buildResponsesBody(config2, messages, stream) : buildChatBody(config2, messages, stream);
@@ -33420,6 +33487,7 @@ function createLlmClient(config2, options = {}) {
       createSizeWatch({ label: "llm.req" }).report(payload.length, `stream=${stream}`);
       const donePost = step.start("http.post", `chars=${payload.length} stream=${stream}`);
       const response = await fetchFn(url2, {
+        redirect: "manual",
         method: "POST",
         headers,
         body: payload,
@@ -33428,23 +33496,24 @@ function createLlmClient(config2, options = {}) {
         // fetch-side signal type.
         signal: controller.signal
       }).finally(donePost);
-      return { response, url: url2, release, touch, abort: () => controller.abort() };
+      return { response, release, touch, abort: () => controller.abort() };
     } catch (error51) {
       release();
       if (signal?.aborted) throw new LlmRequestCanceledError();
-      const code = error51?.cause?.code;
-      if (code && /CERT|TLS|SSL/.test(code)) throw new Error("Translation endpoint TLS validation failed");
+      const code = fields(fields(error51).cause).code ?? fields(error51).code;
+      if (typeof code === "string" && /CERT|TLS|SSL|ERR_INVALID/.test(code)) {
+        throw new InvalidCompletionError("check endpoint URL, headers and TLS configuration");
+      }
       throw new EndpointUnavailable(
-        `Translation endpoint request failed after ${config2.timeoutMs}ms (${url2}): ${describeError(error51)}`,
-        controller.signal.aborted ? "timeout" : "network",
-        error51
+        `Translation endpoint request failed: ${describeNetworkError(error51)}`,
+        controller.signal.aborted ? "timeout" : "network"
       );
     }
   }
   return {
     async complete(messages, requestOptions) {
       const signal = requestOptions?.signal;
-      const { response, url: url2, release, abort } = await postCompletions(messages, false, signal);
+      const { response, release, abort } = await postCompletions(messages, false, requestOptions);
       let body;
       const status = response.status;
       const ok2 = response.ok;
@@ -33455,12 +33524,11 @@ function createLlmClient(config2, options = {}) {
       } catch (error51) {
         abort();
         if (signal?.aborted) throw new LlmRequestCanceledError();
-        if (!ok2) throw httpError(status, "", `Translation endpoint returned HTTP ${status}`);
+        if (!ok2) throw httpError(status, "");
         if (error51 instanceof Error && error51.message.startsWith("Translation endpoint response exceeded")) throw error51;
         throw new EndpointUnavailable(
-          `Translation endpoint request failed after ${config2.timeoutMs}ms (${url2}): ${describeError(error51)}`,
-          "response interrupted",
-          error51
+          `Translation endpoint request failed: ${describeNetworkError(error51)}`,
+          "response interrupted"
         );
       } finally {
         release();
@@ -33469,34 +33537,16 @@ function createLlmClient(config2, options = {}) {
         } catch {
         }
       }
-      if (!ok2) {
-        throw httpError(status, body, `Translation endpoint returned HTTP ${status}: ${excerpt(body)}`);
-      }
-      let content;
-      try {
-        const parsed = JSON.parse(body);
-        content = readResponseText(config2.protocol, parsed);
-      } catch (error51) {
-        throw new Error(`Translation endpoint returned an unexpected response: ${excerpt(body)}`, {
-          cause: error51
-        });
-      }
-      if (typeof content !== "string" || content.length === 0) {
-        throw new Error(`Translation endpoint returned no message text: ${excerpt(body)}`);
-      }
-      return content;
+      if (!ok2) throw httpError(status, body);
+      return parseCompletion(config2.protocol, body);
     },
     async stream(messages, onDelta, requestOptions) {
       const signal = requestOptions?.signal;
-      const { response, url: url2, release, touch, abort } = await postCompletions(messages, true, signal);
+      const { response, release, touch, abort } = await postCompletions(messages, true, requestOptions);
       try {
         if (!response.ok) {
           const body = await readBoundedResponseText(response).catch(() => "");
-          throw httpError(
-            response.status,
-            body,
-            `Translation endpoint refused the stream (HTTP ${response.status}): ${excerpt(body)}`
-          );
+          throw httpError(response.status, body, true);
         }
         if (response.body === null) {
           throw new EndpointUnavailable("Translation endpoint returned an empty stream", "empty stream");
@@ -33504,25 +33554,17 @@ function createLlmClient(config2, options = {}) {
         const contentType = response.headers.get("content-type") ?? "";
         if (!contentType.includes("text/event-stream")) {
           const doneBody = step.start("http.body", "non-sse");
-          const body = await readBoundedResponseText(response).finally(doneBody);
+          const body = await readBoundedResponseText(response).catch((error51) => {
+            if (error51 instanceof Error && error51.message.startsWith("Translation endpoint response exceeded")) throw error51;
+            throw new EndpointUnavailable("Translation endpoint response interrupted", "response interrupted");
+          }).finally(doneBody);
           createSizeWatch({ label: "llm.resp" }).report(body.length, "non-sse");
-          let content;
-          try {
-            content = readResponseText(config2.protocol, JSON.parse(body));
-          } catch (error51) {
-            throw new Error(
-              `Translation endpoint returned an unexpected response: ${excerpt(body)}`,
-              { cause: error51 }
-            );
-          }
-          if (typeof content !== "string" || content.length === 0) {
-            throw new Error(`Translation endpoint returned no message text: ${excerpt(body)}`);
-          }
+          const content = parseCompletion(config2.protocol, body);
           onDelta(content);
           return content;
         }
         try {
-          let waitingForText = config2.streamIdleMs !== void 0;
+          let waitingForText = requestOptions?.deadline !== void 0;
           return await readSseDeltas(
             response.body,
             (delta) => {
@@ -33532,18 +33574,18 @@ function createLlmClient(config2, options = {}) {
               }
               onDelta(delta);
             },
-            (parsed) => readStreamDelta(config2.protocol, parsed),
+            config2.protocol,
             () => {
               if (!waitingForText) touch();
-            }
+            },
+            config2.allowLegacyEof
           );
         } catch (error51) {
           if (signal?.aborted) throw new LlmRequestCanceledError();
           if (error51 instanceof Error && error51.name === "AbortError") {
             throw new EndpointUnavailable(
-              `Translation endpoint stream stalled for ${config2.timeoutMs}ms (${url2})`,
-              "stream timeout",
-              error51
+              `Translation endpoint stream stalled for ${config2.timeoutMs}ms`,
+              "stream timeout"
             );
           }
           throw error51;
@@ -33610,9 +33652,12 @@ function readResponseText(protocol, parsed) {
   if (!Array.isArray(output)) return void 0;
   let text = "";
   for (const item of output) {
-    if (item.type !== "message" || !Array.isArray(item.content)) continue;
+    if (!item || item.type !== "message" || !Array.isArray(item.content)) continue;
+    if (item.status != null && item.status !== "completed") {
+      throw new InvalidCompletionError("message did not complete");
+    }
     for (const part of item.content) {
-      if (part.type === "output_text" && typeof part.text === "string") text += part.text;
+      if (part?.type === "output_text" && typeof part.text === "string") text += part.text;
     }
   }
   return text.length > 0 ? text : void 0;
@@ -33629,7 +33674,7 @@ var SSE_EVENT_SLICE = 2048;
 var SSE_MAX_EVENTS = 2e5;
 var SSE_MAX_CHARS = 4e5;
 var SSE_MAX_DURATION_MS = 10 * 6e4;
-async function readSseDeltas(body, onDelta, readDelta, onChunk) {
+async function readSseDeltas(body, onDelta, protocol, onChunk, allowLegacyEof = false) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const size = createSizeWatch({ label: "llm.sse" });
@@ -33639,6 +33684,24 @@ async function readSseDeltas(body, onDelta, readDelta, onChunk) {
   const doneLoop = step.start("sse.loop");
   let buffer = "";
   let accumulated = "";
+  let completed = false;
+  const readDelta = (parsed, eventName) => {
+    if (parsed === "[DONE]") {
+      completed = true;
+      return;
+    }
+    if (!parsed || typeof parsed !== "object") throw new InvalidCompletionError("malformed stream frame");
+    const event = fields(parsed);
+    const type = typeof event.type === "string" ? event.type : eventName;
+    validatePayload(event, type);
+    if (type !== eventName && eventName) validatePayload(event, eventName);
+    const delta = readStreamDelta(protocol, parsed);
+    if (completed && delta) throw new InvalidCompletionError("text after stream completion");
+    if (type === "response.completed" || Array.isArray(event.choices) && event.choices[0]?.finish_reason === "stop") {
+      completed = true;
+    }
+    return delta;
+  };
   let eventCount = 0;
   let receivedBytes = 0;
   const startedAt = Date.now();
@@ -33660,7 +33723,7 @@ async function readSseDeltas(body, onDelta, readDelta, onChunk) {
       const doneRead = step.start("sse.read");
       const { done, value } = await reader.read().catch((error51) => {
         if (error51 instanceof Error && error51.name === "AbortError") throw error51;
-        throw new EndpointUnavailable("Translation stream interrupted", "connection lost", error51);
+        throw new EndpointUnavailable("Translation stream interrupted", "connection lost");
       }).finally(doneRead);
       if (value !== void 0) {
         receivedBytes += value.byteLength;
@@ -33721,9 +33784,10 @@ async function readSseDeltas(body, onDelta, readDelta, onChunk) {
         await yieldToEventLoop().finally(doneYield);
       }
     }
-    if (accumulated.length === 0) {
+    if (!accumulated.trim()) {
       throw new EndpointUnavailable("Translation endpoint streamed no message text", "empty stream");
     }
+    if (!completed && !allowLegacyEof) throw new EndpointUnavailable("Translation stream ended before completion", "connection lost");
     return accumulated;
   } finally {
     doneLoop();
@@ -33773,24 +33837,30 @@ function consumeSseEvents(buffer, readDelta, onEvent, onData, budget = Number.PO
     processed += 1;
     if (event.length === 0) continue;
     let payload = "";
+    let eventName = "";
     let hasData = false;
     for (const line of event.split(/\r\n|\r|\n/)) {
       const trimmed = line.trim();
+      if (trimmed.startsWith("event:")) eventName = trimmed.slice(6).trim();
       if (!trimmed.startsWith("data:")) continue;
       const value = trimmed.slice("data:".length).trim();
       payload = hasData ? `${payload}
 ${value}` : value;
       hasData = true;
     }
-    if (!hasData || payload === "[DONE]") continue;
+    if (!hasData) continue;
+    if (payload === "[DONE]") {
+      readDelta(payload, eventName);
+      continue;
+    }
     let parsed;
     try {
       parsed = JSON.parse(payload);
     } catch {
-      continue;
+      throw new InvalidCompletionError("malformed stream frame");
     }
     onEvent();
-    const delta = readDelta(parsed);
+    const delta = readDelta(parsed, eventName);
     if (delta !== void 0) onData(delta);
   }
   return { rest, processed };
@@ -33806,12 +33876,9 @@ function findEventBoundary(buffer) {
   if (cr !== -1) return { index: cr, length: 2 };
   return null;
 }
-function excerpt(body) {
-  const flattened = body.replace(/\s+/g, " ").trim();
-  return flattened.length > 300 ? `${flattened.slice(0, 300)}\u2026` : flattened;
-}
-function describeError(error51) {
-  return error51 instanceof Error ? error51.message : String(error51);
+function describeNetworkError(error51) {
+  const code = fields(fields(error51).cause).code ?? fields(error51).message;
+  return typeof code === "string" && /^(ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|ETIMEDOUT)$/.test(code) ? code : "endpoint down";
 }
 async function completeStreamFirst(client, messages, onDelta = () => void 0, options) {
   try {
@@ -33820,8 +33887,7 @@ async function completeStreamFirst(client, messages, onDelta = () => void 0, opt
     if (isTranslationCanceled(error51) || options?.signal?.aborted) {
       throw isTranslationCanceled(error51) ? error51 : new LlmRequestCanceledError();
     }
-    if (error51 instanceof Error && error51.message.startsWith(TRANSLATION_ROUTE_FAILED)) throw error51;
-    if (isPermanentTranslationHttpRefusal(error51)) throw error51;
+    if (!(error51 instanceof StreamRefusedError)) throw error51;
     return client.complete(messages, options);
   }
 }
@@ -33831,23 +33897,33 @@ function createTranslationClient(primary, backups, options) {
   if (!backups?.length) return createLlmClient(primary, options);
   const endpoints = [primary, ...backups];
   async function run(messages, request, onDelta) {
-    const deadline = Date.now() + primary.timeoutMs;
+    const deadline = Math.min(request?.deadline ?? Infinity, Date.now() + 2 * primary.timeoutMs);
     let emitted = false;
     for (const [index, endpoint] of endpoints.entries()) {
       if (request?.signal?.aborted) throw new LlmRequestCanceledError();
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const timeoutMs = Math.max(1, Math.floor(remaining / (endpoints.length - index)));
-      const client = createLlmClient({ ...endpoint, timeoutMs, streamIdleMs: primary.timeoutMs }, options);
+      if (deadline <= Date.now()) break;
+      const timeoutMs = index === 0 ? primary.timeoutMs : Math.max(1, Math.min(primary.timeoutMs, Math.floor((deadline - Date.now()) / (endpoints.length - index))));
+      const client = createLlmClient({ ...endpoint, timeoutMs }, options);
+      const attempt = { ...request, deadline };
       try {
-        if (!onDelta) return await client.complete(messages, request);
-        return await client.stream(messages, (delta) => {
-          if (delta) emitted = true;
-          onDelta(delta);
-        }, request);
+        if (!onDelta) return await client.complete(messages, attempt);
+        try {
+          return await client.stream(messages, (delta) => {
+            if (delta && !request?.buffered) emitted = true;
+            onDelta(delta);
+          }, attempt);
+        } catch (error51) {
+          if (!(error51 instanceof StreamRefusedError) || emitted) throw error51;
+          return await client.complete(messages, attempt);
+        }
       } catch (error51) {
         if (request?.signal?.aborted || isTranslationCanceled(error51)) throw new LlmRequestCanceledError();
-        if (emitted) throw new Error(TRANSLATION_ROUTE_FAILED + " (stream interrupted)");
+        if (emitted) {
+          const failure = new Error(TRANSLATION_ROUTE_FAILED + " (stream interrupted)");
+          if (error51 instanceof EndpointUnavailable) failure.name = "TranslationStreamInterrupted";
+          throw failure;
+        }
+        if (index > 0 && index + 1 < endpoints.length && error51 instanceof Error && /^Translation endpoint returned HTTP (401|404)$/.test(error51.message)) continue;
         if (!(error51 instanceof EndpointUnavailable)) throw error51;
         if (index === endpoints.length - 1) {
           throw new Error(TRANSLATION_ROUTE_FAILED + " (" + error51.reason + ")");
@@ -33944,9 +34020,12 @@ function createTranslationInflightRegistry() {
           done();
         }
       }))().catch((error51) => {
-        const recover = entry.recoveries?.values().next().value;
-        if (!recover || controller.signal.aborted) throw error51;
-        return recover();
+        if (controller.signal.aborted || !(error51 instanceof Error) || error51.name !== "EndpointUnavailable" && error51.name !== "TranslationStreamInterrupted") throw error51;
+        for (const recover of entry.recoveries ?? []) {
+          const result = recover(entry.partial.length > 0);
+          if (result) return result;
+        }
+        throw error51;
       }).finally(() => {
         if (entries.get(key) === entry) entries.delete(key);
       });
@@ -34833,10 +34912,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path3) {
-  if (!path3)
+function getElementAtPath(obj, path4) {
+  if (!path4)
     return obj;
-  return path3.reduce((acc, key) => acc?.[key], obj);
+  return path4.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -35245,11 +35324,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path3, issues) {
+function prefixIssues(path4, issues) {
   return issues.map((iss) => {
     var _a4;
     (_a4 = iss).path ?? (_a4.path = []);
-    iss.path.unshift(path3);
+    iss.path.unshift(path4);
     return iss;
   });
 }
@@ -35396,16 +35475,16 @@ function flattenError(error51, mapper = (issue2) => issue2.message) {
 }
 function formatError(error51, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error52, path3 = []) => {
+  const processError = (error52, path4 = []) => {
     for (const issue2 of error52.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path3, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path4, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
       } else {
-        const fullpath = [...path3, ...issue2.path];
+        const fullpath = [...path4, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -35432,17 +35511,17 @@ function formatError(error51, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error51, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error52, path3 = []) => {
+  const processError = (error52, path4 = []) => {
     var _a4, _b2;
     for (const issue2 of error52.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path3, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path4, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
       } else {
-        const fullpath = [...path3, ...issue2.path];
+        const fullpath = [...path4, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -35474,8 +35553,8 @@ function treeifyError(error51, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path3 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path3) {
+  const path4 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path4) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -48167,13 +48246,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path3 = ref.slice(1).split("/").filter(Boolean);
-  if (path3.length === 0) {
+  const path4 = ref.slice(1).split("/").filter(Boolean);
+  if (path4.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path3[0] === defsKey) {
-    const key = path3[1];
+  if (path4[0] === defsKey) {
+    const key = path4[1];
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -48700,8 +48779,8 @@ var translateSettings = (0, import_plugin.defineSettings)({
     /** Optional Codex CLI executable path for the direct provider (Windows .cmd escape hatch). */
     codexExecutablePath: external_exports.string().trim().default(""),
     translatePrompts: external_exports.boolean().default(true),
-    /** Set false to use the HTTP endpoint directly for Claude translations. */
-    useClaudeHiddenTranslation: external_exports.boolean().optional(),
+    /** Opt in to a separate Claude query. Existing installations stay on HTTP. */
+    claudePromptTranslationOptIn: external_exports.boolean().optional(),
     translateResponses: external_exports.boolean().default(true),
     /** Translate provider notification previews on the daemon, independently of timeline display. */
     translateNotifications: external_exports.boolean().default(false),
@@ -48956,26 +49035,36 @@ async function withTimeout(promise2, timeoutMs, message) {
 }
 
 // server/translation-backend.ts
-async function completeWithHiddenBackend(backend, request, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
+async function completeWithHiddenBackend(backend, request, timeoutMs, deadline = Date.now() + timeoutMs, recovery = false) {
   async function attempt(ms2, run) {
-    if (request.signal.aborted) throw new LlmRequestCanceledError();
+    if (request.signal.aborted || backend?.closedSignal?.aborted) throw new LlmRequestCanceledError();
     if (ms2 <= 0) throw new Error("Translation timed out");
     const controller = new AbortController();
     const abort = () => controller.abort();
     request.signal.addEventListener("abort", abort, { once: true });
+    backend?.closedSignal?.addEventListener("abort", abort, { once: true });
     try {
-      return await withTimeout(run(controller.signal), ms2, "Translation timed out");
+      const work = run(controller.signal);
+      const canceled = new Promise((_3, reject) => {
+        if (controller.signal.aborted) reject(new LlmRequestCanceledError());
+        else controller.signal.addEventListener("abort", () => reject(new LlmRequestCanceledError()), { once: true });
+      });
+      return await withTimeout(Promise.race([work, canceled]), ms2, "Translation timed out");
     } finally {
       request.signal.removeEventListener("abort", abort);
+      backend?.closedSignal?.removeEventListener("abort", abort);
       controller.abort();
     }
   }
-  try {
-    return await attempt(Math.ceil(timeoutMs * 2 / 3), (signal) => backend.complete({ ...request, signal }));
-  } catch {
-    return attempt(deadline - Date.now(), (signal) => request.client.complete(request.messages, { signal }));
+  if (backend) {
+    const budget = Math.min(deadline - Date.now(), Math.ceil(timeoutMs / 2));
+    try {
+      return await attempt(budget, (signal) => backend.complete({ ...request, signal }));
+    } catch (error51) {
+      if (recovery || request.signal.aborted || isTranslationCanceled(error51)) throw error51;
+    }
   }
+  return attempt(deadline - Date.now(), (signal) => request.client.complete(request.messages, { signal, deadline }));
 }
 
 // server/prompt-text.ts
@@ -49108,11 +49197,11 @@ function legacyCacheKey(key) {
     return void 0;
   }
   if (typeof parsed !== "object" || parsed === null) return void 0;
-  const fields = { ...parsed };
-  if (!("protocol" in fields) && !("scope" in fields)) return void 0;
-  delete fields["protocol"];
-  delete fields["scope"];
-  return `${prefix}${JSON.stringify(fields)}`;
+  const fields2 = { ...parsed };
+  if (!("protocol" in fields2) && !("scope" in fields2)) return void 0;
+  delete fields2["protocol"];
+  delete fields2["scope"];
+  return `${prefix}${JSON.stringify(fields2)}`;
 }
 var sharedUpstreamGates = /* @__PURE__ */ new WeakMap();
 function upstreamGateFor(deps) {
@@ -49168,8 +49257,7 @@ function createTranslator(deps) {
           endpoint: values.endpointBaseUrl,
           model: values.endpointModel,
           protocol: values.endpointProtocol,
-          effort: values.translationReasoningEffort,
-          route: routeDigest(values)
+          effort: values.translationReasoningEffort
         })
       );
     }
@@ -49179,7 +49267,6 @@ function createTranslator(deps) {
       direction,
       pair,
       systemPrompt,
-      route: routeDigest(values),
       endpointBaseUrl: values.endpointBaseUrl,
       endpointModel: values.endpointModel,
       endpointProtocol: values.endpointProtocol,
@@ -49209,6 +49296,7 @@ function createTranslator(deps) {
     if (scopeKey !== void 0) await backendFor(scopeKey);
     const client = createTranslationClient(
       {
+        allowLegacyEof: !deps.allowFallback?.(contextKey),
         baseUrl: values.endpointBaseUrl,
         apiKey: values.endpointApiKey,
         model: values.endpointModel,
@@ -49239,8 +49327,11 @@ ${snapshot.memory}` : systemPrompt;
       }
     }
     const userContent = wrapTranslationInput(text);
+    const route = routeDigest(values);
     return {
       key,
+      inflightKey: route ? key + ":" + route : key,
+      totalTimeoutMs: values.translationTimeoutMs * (route ? 2 : 1),
       client,
       prefixMessages: messages,
       systemPrompt,
@@ -49323,7 +49414,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
             try {
               return await backend.stream(request);
             } catch (error51) {
-              if (accumulated.length > 0) throw error51;
+              if (accumulated.length > 0 || sessionSignal.aborted || isTranslationCanceled(error51)) throw error51;
               return completeStreamFirst(request.client, [...request.messages], onDelta, { signal: sessionSignal });
             }
           },
@@ -49336,7 +49427,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
     };
   }
   function completeProducer(prepared, source, direction, route) {
-    const { priority, promptBackend, httpAlreadyFailed } = route;
+    const { priority, promptBackend, recoveryDeadline } = route;
     return async ({ signal }) => {
       const done = step4.start("endpoint.complete", `chars=${prepared.requestContent.length}`);
       const translated = await runInTranslationSession(
@@ -49349,15 +49440,21 @@ ${snapshot.memory}` : prepared.systemPrompt;
               messages: requestMessagesAtExecution(prepared),
               signal: sessionSignal
             };
-            if (prepared.recordContext && promptBackend) {
-              if (httpAlreadyFailed) return promptBackend.complete(request);
-              return completeWithHiddenBackend(promptBackend, request, prepared.timeoutMs);
+            if (promptBackend || recoveryDeadline !== void 0) {
+              return completeWithHiddenBackend(
+                promptBackend,
+                request,
+                prepared.timeoutMs,
+                recoveryDeadline ?? Date.now() + prepared.totalTimeoutMs,
+                recoveryDeadline !== void 0
+              );
             }
             const backend = await backendFor(prepared.recordContext?.scopeKey);
             if (backend === void 0 || backend.kind === "http") return request.client.complete([...request.messages], { signal: request.signal });
             try {
               return await backend.complete(request);
-            } catch {
+            } catch (error51) {
+              if (sessionSignal.aborted || isTranslationCanceled(error51)) throw error51;
               return request.client.complete([...request.messages], { signal: request.signal });
             }
           },
@@ -49370,11 +49467,11 @@ ${snapshot.memory}` : prepared.systemPrompt;
     };
   }
   function joinOrStart(prepared, produce, options) {
-    const joined = inflight.join(prepared.key, options);
+    const joined = inflight.join(prepared.inflightKey, options);
     if (joined !== void 0) return joined;
     const committed = cache.get(prepared.key);
     if (committed !== void 0) return Promise.resolve(committed);
-    return inflight.start(prepared.key, produce, options);
+    return inflight.start(prepared.inflightKey, produce, options);
   }
   async function joinBounded(joined, timeoutMs, outer) {
     const controller = new AbortController();
@@ -49430,7 +49527,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
       first,
       "display",
       (sessionSignal) => upstream.run(
-        () => completeStreamFirst(first.client, messages, () => void 0, { signal: sessionSignal }),
+        () => completeStreamFirst(first.client, messages, () => void 0, { signal: sessionSignal, buffered: true }),
         { signal: sessionSignal, priority }
       ),
       signal
@@ -49498,19 +49595,24 @@ ${snapshot.memory}` : prepared.systemPrompt;
         return prepared.cached;
       }
       const promptBackend = direction === "user-to-agent" && prepared.recordContext ? options?.promptBackend : void 0;
-      if (inflight.has(prepared.key)) {
+      if (inflight.has(prepared.inflightKey)) {
+        const deadline = Date.now() + prepared.totalTimeoutMs;
+        const canRecover = direction === "user-to-agent" && options?.priority && (promptBackend || deps.allowFallback?.(options.contextKey));
         const joined = await joinBounded(
-          (signal) => inflight.join(prepared.key, {
+          (signal) => inflight.join(prepared.inflightKey, {
             signal,
-            // A display job may have started HTTP before this prompt. Keep
-            // one shared result even if that request fails, without retrying HTTP.
-            recover: promptBackend && (() => completeProducer(prepared, text, direction, {
-              priority: true,
-              promptBackend,
-              httpAlreadyFailed: true
-            })({ signal }))
+            // After partial display output only the waiting prompt may start a
+            // fresh unary pass. Before any output, never replay failed HTTP.
+            recover: canRecover ? (partial2) => {
+              if (!partial2 && !promptBackend) return void 0;
+              return completeProducer(prepared, text, direction, {
+                priority: true,
+                promptBackend: partial2 ? void 0 : promptBackend,
+                recoveryDeadline: deadline
+              })({ signal });
+            } : void 0
           }),
-          prepared.timeoutMs,
+          prepared.totalTimeoutMs,
           options?.signal
         );
         if (joined !== void 0) return joined;
@@ -49574,10 +49676,10 @@ ${snapshot.memory}` : prepared.systemPrompt;
           continue;
         }
         misses.set(index, prepared);
-        if (inflight.has(prepared.key) || freshKeys.has(prepared.key)) {
+        if (inflight.has(prepared.inflightKey) || freshKeys.has(prepared.inflightKey)) {
           followers.push(index);
         } else {
-          freshKeys.add(prepared.key);
+          freshKeys.add(prepared.inflightKey);
           fresh.push(index);
         }
       }
@@ -49598,7 +49700,8 @@ ${snapshot.memory}` : prepared.systemPrompt;
           const produce = streamProducer(prepared, texts[index] ?? "", direction, priority);
           track(
             index,
-            inflight.start(prepared.key, (context) => packLane(() => produce(context)), {
+            inflight.start(prepared.inflightKey, (context) => packLane(() => produce(context)), {
+              display: true,
               onProgress: progressFor(index),
               signal: signals?.[index]
             })
@@ -49624,7 +49727,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
           track(
             index,
             inflight.start(
-              prepared.key,
+              prepared.inflightKey,
               async (context) => {
                 context.signal.addEventListener("abort", leavePack, { once: true });
                 const parsed = await packWork;
@@ -49632,14 +49735,14 @@ ${snapshot.memory}` : prepared.systemPrompt;
                 if (translated !== void 0) return translated;
                 return fallbackLane(() => streamProducer(prepared, source, direction, priority)(context));
               },
-              { onProgress: progressFor(index), signal: signals?.[index] }
+              { display: true, onProgress: progressFor(index), signal: signals?.[index] }
             )
           );
         });
       }
       for (const index of followers) {
         const prepared = misses.get(index);
-        const joined = inflight.join(prepared.key, {
+        const joined = inflight.join(prepared.inflightKey, {
           onProgress: progressFor(index),
           signal: signals?.[index]
         });
@@ -49680,7 +49783,6 @@ function cacheKey(input) {
     direction: input.direction,
     source: input.pair.source,
     target: input.pair.target,
-    route: input.route,
     baseUrl: digest(input.endpointBaseUrl),
     model: digest(input.endpointModel),
     protocol: input.endpointProtocol,
@@ -49705,7 +49807,6 @@ function promptDisplayKey(values, text, scopeKey) {
     direction: "user-to-agent",
     pair,
     systemPrompt: resolveTranslationSystemPrompt(values, pair),
-    route: routeDigest(values),
     endpointBaseUrl: values.endpointBaseUrl,
     endpointModel: values.endpointModel,
     endpointProtocol: values.endpointProtocol,
@@ -50273,13 +50374,13 @@ async function markManagedClaudeFork(cwd, configDir, sessionId) {
     if (error51.code !== "EEXIST") throw error51;
   }
 }
-async function readTranscriptPreview(path3) {
-  const base = path3.split(/[\\/]/).pop() ?? "";
+async function readTranscriptPreview(path4) {
+  const base = path4.split(/[\\/]/).pop() ?? "";
   const claudeSessionId = /^([0-9a-fA-F][0-9a-fA-F-]{7,})\.jsonl$/.exec(base)?.[1];
   if (claudeSessionId === void 0) return null;
   let raw;
   try {
-    raw = await (0, import_promises15.readFile)(path3, "utf8");
+    raw = await (0, import_promises15.readFile)(path4, "utf8");
   } catch {
     return null;
   }
@@ -50313,7 +50414,7 @@ async function readTranscriptPreview(path3) {
   const title = customTitle ?? aiTitle ?? promptTitle;
   if (title === void 0) return null;
   try {
-    updatedAt = (await (0, import_promises15.stat)(path3)).mtime;
+    updatedAt = (await (0, import_promises15.stat)(path4)).mtime;
   } catch {
   }
   return { claudeSessionId, title: title.length > 200 ? `${title.slice(0, 200)}\u2026` : title, updatedAt };
@@ -52040,8 +52141,8 @@ function readString3(value) {
 }
 var YIELD_EVERY_LINES = 200;
 var YIELD_EVERY_BYTES = 2 * 1024 * 1024;
-async function* readJsonLines(path3) {
-  const stream = (0, import_node_fs4.createReadStream)(path3, { encoding: "utf8" });
+async function* readJsonLines(path4) {
+  const stream = (0, import_node_fs4.createReadStream)(path4, { encoding: "utf8" });
   const lines = (0, import_node_readline.createInterface)({ input: stream, crlfDelay: Infinity });
   let lineCount = 0;
   let byteCount = 0;
@@ -52570,17 +52671,96 @@ function createEmitPacer(options = {}) {
 }
 
 // server/claude-translation-backend.ts
+var import_node_os4 = require("node:os");
+var import_node_path8 = __toESM(require("node:path"));
+var import_promises18 = require("node:fs/promises");
+var launchKeys = /* @__PURE__ */ new Set([
+  "HOME",
+  "USERPROFILE",
+  "PATH",
+  "Path",
+  "SystemRoot",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "NO_PROXY",
+  "https_proxy",
+  "http_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"
+]);
+async function resolveHiddenOptions(cwd, sessionEnv, settings, extraArgs, model, executable) {
+  const configDir = import_node_path8.default.resolve(cwd, sessionEnv.CLAUDE_CONFIG_DIR || resolveClaudeConfigDir());
+  const custom2 = configDir !== import_node_path8.default.resolve(resolveClaudeConfigDir());
+  const unsupported = () => new Error("Cannot isolate the Claude account for translation");
+  if (custom2) {
+    const userSettings = await (0, import_promises18.stat)(import_node_path8.default.join(configDir, "settings.json")).catch((error51) => {
+      if (error51.code !== "ENOENT") throw error51;
+      return void 0;
+    });
+    if (userSettings) throw unsupported();
+  }
+  if (extraArgs && ("settings" in extraArgs || "setting-sources" in extraArgs)) throw unsupported();
+  const resolved = await withTimeout(OGt({
+    cwd,
+    settingSources: custom2 ? ["project", "local"] : ["user", "project", "local"]
+  }), 2e3, "Claude account resolution timed out");
+  if (resolved.sources.some(
+    ({ source, settings: settings2 }) => (source === "project" || source === "local") && (settings2.env || settings2.apiKeyHelper || settings2.model)
+  )) throw unsupported();
+  const effective = { ...resolved.effective, ...settings };
+  if (effective.apiKeyHelper || effective.proxyAuthHelper || effective.awsCredentialExport || effective.awsAuthRefresh || effective.gcpAuthRefresh || effective.policyHelper) throw unsupported();
+  const inline = { ...resolved.effective.env, ...settings.env };
+  function select(input) {
+    const selected = {};
+    for (const [key, value] of Object.entries(input)) {
+      if (value === void 0) continue;
+      if (launchKeys.has(key)) selected[key] = value;
+      else if (/^(CLAUDE_CODE_USE_|ANTHROPIC_.*(BASE_URL|AUTH|TOKEN$|API_KEY)|CLAUDE_CODE_OAUTH_)/.test(key)) {
+        throw unsupported();
+      }
+    }
+    return selected;
+  }
+  if (inline.CLAUDE_CONFIG_DIR || inline.HOME || inline.USERPROFILE) throw unsupported();
+  return {
+    cwd: (0, import_node_os4.tmpdir)(),
+    env: { ...select(process.env), ...select(sessionEnv), CLAUDE_CONFIG_DIR: configDir },
+    settings: { env: select(inline), model: effective.model },
+    ...model !== null ? { model } : {},
+    ...executable !== null ? { pathToClaudeCodeExecutable: executable } : {}
+  };
+}
 function createClaudeHiddenTranslationBackend(options) {
   const lifetime = new AbortController();
   async function run(request) {
     const controller = new AbortController();
     const abort = () => controller.abort();
-    if (request.signal.aborted || lifetime.signal.aborted) throw new Error("Claude translation canceled");
+    if (request.signal.aborted || lifetime.signal.aborted) throw new LlmRequestCanceledError();
     request.signal.addEventListener("abort", abort, { once: true });
     lifetime.signal.addEventListener("abort", abort, { once: true });
     let query;
     try {
-      const base = options.optionsFactory();
+      const pending = options.optionsFactory();
+      const base = pending instanceof Promise ? await pending : pending;
+      if (controller.signal.aborted) throw new LlmRequestCanceledError();
       query = options.queryFactory({
         prompt: { async *[Symbol.asyncIterator]() {
           yield toUserMessage(request.messages);
@@ -52594,14 +52774,16 @@ function createClaudeHiddenTranslationBackend(options) {
           tools: [],
           skills: [],
           strictMcpConfig: true,
-          settingSources: ["user"],
+          mcpServers: {},
+          canUseTool: async () => ({ behavior: "deny", message: "Translation has no tools" }),
+          settingSources: [],
           settings: { ...typeof base.settings === "object" ? base.settings : {}, disableAllHooks: true },
           permissionMode: "dontAsk"
         }
       });
       let text = "";
       for await (const message of query) {
-        if (controller.signal.aborted) throw new Error("Claude translation canceled");
+        if (controller.signal.aborted) throw new LlmRequestCanceledError();
         if (isUnsafeMessage(message)) throw new Error("Claude translation session emitted a tool or permission event");
         if (message.type === "result") {
           if (message.subtype !== "success" || message.is_error) throw new Error("Claude translation failed");
@@ -52617,6 +52799,9 @@ function createClaudeHiddenTranslationBackend(options) {
         }
       }
       throw new Error("Claude translation ended without a result");
+    } catch (error51) {
+      if (controller.signal.aborted) throw new LlmRequestCanceledError();
+      throw error51;
     } finally {
       request.signal.removeEventListener("abort", abort);
       lifetime.signal.removeEventListener("abort", abort);
@@ -52625,6 +52810,7 @@ function createClaudeHiddenTranslationBackend(options) {
   }
   return {
     kind: "claude",
+    closedSignal: lifetime.signal,
     complete: run,
     stream: run,
     close: async () => lifetime.abort()
@@ -52688,7 +52874,7 @@ function scanPathForClaude(pathValue, platform) {
   for (const name of names) {
     for (const directory of directories) {
       if (directory.length === 0) continue;
-      const candidate = import_node_path8.default.join(directory, name);
+      const candidate = import_node_path9.default.join(directory, name);
       try {
         (0, import_node_fs5.accessSync)(candidate, import_node_fs5.constants.X_OK);
         return candidate;
@@ -53050,10 +53236,10 @@ async function openSession(input, context, capabilities, signal) {
       effectiveConfigDir,
       configuredConfigDir,
       resolveClaudeConfigDir(),
-      import_node_path8.default.join((0, import_node_os4.homedir)(), ".claude")
+      import_node_path9.default.join((0, import_node_os5.homedir)(), ".claude")
     ]);
     checkOpen();
-    if (located !== void 0 && located !== import_node_path8.default.resolve(effectiveConfigDir)) effectiveConfigDir = located;
+    if (located !== void 0 && located !== import_node_path9.default.resolve(effectiveConfigDir)) effectiveConfigDir = located;
   }
   const configDirChanged = effectiveConfigDir !== declaredConfigDir;
   if (configDirChanged) {
@@ -53114,14 +53300,15 @@ async function openSession(input, context, capabilities, signal) {
     translationBackend: createClaudeHiddenTranslationBackend({
       queryFactory: context.queryFactory,
       optionsFactory: () => {
-        const { env, model } = resolveProviderOptions(session.config).settings;
-        return {
-          cwd: session.config.cwd,
-          env: { ...process.env, ...omitTranslationBridgeEnv(session.config.env) },
-          settings: { env, model },
-          ...session.desiredModel !== null ? { model: session.desiredModel } : {},
-          ...executable !== null ? { pathToClaudeCodeExecutable: executable } : {}
-        };
+        const { settings: settings2, spread: spread2 } = resolveProviderOptions(session.config);
+        return resolveHiddenOptions(
+          session.config.cwd,
+          session.config.env,
+          settings2,
+          spread2.extraArgs,
+          session.desiredModel,
+          executable
+        );
       }
     }),
     translatedSystemPrompt,
@@ -53237,11 +53424,11 @@ async function openSession(input, context, capabilities, signal) {
       }
       if (!session.claudeSessionId) throw new Error("Send a message first so Claude has a persisted session to fork");
       if (session.query) await resetQuery(session, context.emit);
-      const declared = import_node_path8.default.resolve(session.config.env["CLAUDE_CONFIG_DIR"] ?? resolveClaudeConfigDir());
+      const declared = import_node_path9.default.resolve(session.config.env["CLAUDE_CONFIG_DIR"] ?? resolveClaudeConfigDir());
       const configDir = await findClaudeTranscriptConfigDir(
         session.config.cwd,
         session.claudeSessionId,
-        [declared, configuredConfigDir, resolveClaudeConfigDir(), import_node_path8.default.join((0, import_node_os4.homedir)(), ".claude")]
+        [declared, configuredConfigDir, resolveClaudeConfigDir(), import_node_path9.default.join((0, import_node_os5.homedir)(), ".claude")]
       ) ?? declared;
       const config2 = claudeSessionForkConfig(session);
       return {
@@ -53884,7 +54071,7 @@ function isImageMimeType(mimeType) {
 function translationOptions(session, values) {
   return {
     contextKey: session.contextKey,
-    promptBackend: values.useClaudeHiddenTranslation === false ? void 0 : session.translationBackend,
+    promptBackend: values.claudePromptTranslationOptIn === true ? session.translationBackend : void 0,
     signal: session.translationAbort.signal
   };
 }

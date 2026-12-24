@@ -42,7 +42,7 @@ import {
   type TranslateDirection,
   type TranslateSettingsValues,
 } from "../shared/translate";
-import { TRANSLATION_BUSY_MESSAGE } from "../shared/translation-retry";
+import { TRANSLATION_BUSY_MESSAGE, TRANSLATION_ROUTE_FAILED } from "../shared/translation-retry";
 import {
   isSerializedAttachment,
   promptTranslationParts,
@@ -356,6 +356,8 @@ export function createTranslator(deps: TranslatorDeps): Translator {
 
   type PreparedMiss = {
     key: string;
+    inflightKey: string;
+    totalTimeoutMs: number;
     client: LlmClient;
     prefixMessages: ChatMessage[];
     systemPrompt: string;
@@ -412,7 +414,6 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           model: values.endpointModel,
           protocol: values.endpointProtocol,
           effort: values.translationReasoningEffort,
-          route: routeDigest(values),
         }),
       );
     }
@@ -435,7 +436,6 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       direction,
       pair,
       systemPrompt,
-      route: routeDigest(values),
       endpointBaseUrl: values.endpointBaseUrl,
       endpointModel: values.endpointModel,
       endpointProtocol: values.endpointProtocol,
@@ -477,6 +477,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     if (scopeKey !== undefined) await backendFor(scopeKey);
     const client = createTranslationClient(
       {
+        allowLegacyEof: !deps.allowFallback?.(contextKey),
         baseUrl: values.endpointBaseUrl,
         apiKey: values.endpointApiKey,
         model: values.endpointModel,
@@ -509,8 +510,13 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       }
     }
     const userContent = wrapTranslationInput(text);
+    // Changing a backup must not invalidate completed translations. Only
+    // concurrent jobs need to agree on which services may receive the text.
+    const route = routeDigest(values);
     return {
       key,
+      inflightKey: route ? key + ":" + route : key,
+      totalTimeoutMs: values.translationTimeoutMs * (route ? 2 : 1),
       client,
       prefixMessages: messages,
       systemPrompt,
@@ -625,7 +631,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
               // Provider-specific hidden sessions are best effort. A failed
               // hidden query must never make the visible translation path
               // unusable; retry through the configured HTTP endpoint.
-              if (accumulated.length > 0) throw error;
+              if (accumulated.length > 0 || sessionSignal.aborted || isTranslationCanceled(error)) throw error;
               return completeStreamFirst(request.client, [...request.messages], onDelta, { signal: sessionSignal });
             }
           },
@@ -648,9 +654,9 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     prepared: PreparedMiss,
     source: string,
     direction: TranslateDirection,
-    route: { priority?: boolean; promptBackend?: TranslationBackend; httpAlreadyFailed?: boolean },
+    route: { priority?: boolean; promptBackend?: TranslationBackend; recoveryDeadline?: number },
   ): (context: Pick<InflightProducerContext, "signal">) => Promise<string> {
-    const { priority, promptBackend, httpAlreadyFailed } = route;
+    const { priority, promptBackend, recoveryDeadline } = route;
     return async ({ signal }) => {
       const done = step.start("endpoint.complete", `chars=${prepared.requestContent.length}`);
       const translated = await runInTranslationSession(
@@ -663,15 +669,19 @@ export function createTranslator(deps: TranslatorDeps): Translator {
               messages: requestMessagesAtExecution(prepared),
               signal: sessionSignal,
             };
-            if (prepared.recordContext && promptBackend) {
-              if (httpAlreadyFailed) return promptBackend.complete(request);
-              return completeWithHiddenBackend(promptBackend, request, prepared.timeoutMs);
+            if (promptBackend || recoveryDeadline !== undefined) {
+              return completeWithHiddenBackend(
+                promptBackend, request, prepared.timeoutMs,
+                recoveryDeadline ?? Date.now() + prepared.totalTimeoutMs,
+                recoveryDeadline !== undefined,
+              );
             }
             const backend = await backendFor(prepared.recordContext?.scopeKey);
             if (backend === undefined || backend.kind === "http") return request.client.complete([...request.messages], { signal: request.signal });
             try {
               return await backend.complete(request);
-            } catch {
+            } catch (error) {
+              if (sessionSignal.aborted || isTranslationCanceled(error)) throw error;
               return request.client.complete([...request.messages], { signal: request.signal });
             }
           },
@@ -695,11 +705,11 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     produce: (context: InflightProducerContext) => Promise<string>,
     options: InflightWaitOptions,
   ): Promise<string> {
-    const joined = inflight.join(prepared.key, options);
+    const joined = inflight.join(prepared.inflightKey, options);
     if (joined !== undefined) return joined;
     const committed = cache.get(prepared.key);
     if (committed !== undefined) return Promise.resolve(committed);
-    return inflight.start(prepared.key, produce, options);
+    return inflight.start(prepared.inflightKey, produce, options);
   }
 
   /**
@@ -783,7 +793,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       first,
       "display",
       (sessionSignal) => upstream.run(
-        () => completeStreamFirst(first.client, messages, () => undefined, { signal: sessionSignal }),
+        () => completeStreamFirst(first.client, messages, () => undefined, { signal: sessionSignal, buffered: true }),
         { signal: sessionSignal, priority },
       ),
       signal,
@@ -891,17 +901,23 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       // exactly what the agent received, billed once.
       // (The producer's commit records the reverse entry for every waiter.)
       const promptBackend = direction === "user-to-agent" && prepared.recordContext ? options?.promptBackend : undefined;
-      if (inflight.has(prepared.key)) {
+      if (inflight.has(prepared.inflightKey)) {
+        const deadline = Date.now() + prepared.totalTimeoutMs;
+        const canRecover = direction === "user-to-agent" && options?.priority &&
+          (promptBackend || deps.allowFallback?.(options.contextKey));
         const joined = await joinBounded(
-          (signal) => inflight.join(prepared.key, {
+          (signal) => inflight.join(prepared.inflightKey, {
             signal,
-            // A display job may have started HTTP before this prompt. Keep
-            // one shared result even if that request fails, without retrying HTTP.
-            recover: promptBackend && (() => completeProducer(prepared, text, direction, {
-              priority: true, promptBackend, httpAlreadyFailed: true,
-            })({ signal })),
+            // After partial display output only the waiting prompt may start a
+            // fresh unary pass. Before any output, never replay failed HTTP.
+            recover: canRecover ? (partial) => {
+              if (!partial && !promptBackend) return undefined;
+              return completeProducer(prepared, text, direction, {
+                priority: true, promptBackend: partial ? undefined : promptBackend, recoveryDeadline: deadline,
+              })({ signal });
+            } : undefined,
           }),
-          prepared.timeoutMs,
+          prepared.totalTimeoutMs,
           options?.signal,
         );
         if (joined !== undefined) return joined;
@@ -974,10 +990,10 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           continue;
         }
         misses.set(index, prepared);
-        if (inflight.has(prepared.key) || freshKeys.has(prepared.key)) {
+        if (inflight.has(prepared.inflightKey) || freshKeys.has(prepared.inflightKey)) {
           followers.push(index);
         } else {
-          freshKeys.add(prepared.key);
+          freshKeys.add(prepared.inflightKey);
           fresh.push(index);
         }
       }
@@ -1003,7 +1019,8 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           const produce = streamProducer(prepared, texts[index] ?? "", direction, priority);
           track(
             index,
-            inflight.start(prepared.key, (context) => packLane(() => produce(context)), {
+            inflight.start(prepared.inflightKey, (context) => packLane(() => produce(context)), {
+              display: true,
               onProgress: progressFor(index),
               signal: signals?.[index],
             }),
@@ -1033,7 +1050,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           track(
             index,
             inflight.start(
-              prepared.key,
+              prepared.inflightKey,
               async (context) => {
                 context.signal.addEventListener("abort", leavePack, { once: true });
                 const parsed = await packWork;
@@ -1042,14 +1059,14 @@ export function createTranslator(deps: TranslatorDeps): Translator {
                 // The model dropped the item tags: this item streams alone.
                 return fallbackLane(() => streamProducer(prepared, source, direction, priority)(context));
               },
-              { onProgress: progressFor(index), signal: signals?.[index] },
+              { display: true, onProgress: progressFor(index), signal: signals?.[index] },
             ),
           );
         });
       }
       for (const index of followers) {
         const prepared = misses.get(index) as PreparedMiss;
-        const joined = inflight.join(prepared.key, {
+        const joined = inflight.join(prepared.inflightKey, {
           onProgress: progressFor(index),
           signal: signals?.[index],
         });
@@ -1121,6 +1138,7 @@ export function createTranslateHandler(
     : options?.deadlineMs ?? TRANSLATE_INVOKE_DEADLINE_MS;
   return async function handleTranslate(input: TranslateHandlerInput) {
     const controller = new AbortController();
+    let routed = false;
     let timer: NodeJS.Timeout | undefined;
     const expired = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
@@ -1128,7 +1146,8 @@ export function createTranslateHandler(
         // wait with the canceled error, and this race must surface the
         // deadline message instead of that generic cancellation.
         reject(new Error(
-          `Translation did not finish within ${deadlineMs}ms; this request stopped waiting`
+          (routed ? TRANSLATION_ROUTE_FAILED + ": " : "")
+          + `Translation did not finish within ${deadlineMs}ms; this request stopped waiting`
           + " (the translation keeps running only while another caller shares it)",
         ));
         controller.abort();
@@ -1140,6 +1159,7 @@ export function createTranslateHandler(
     const callOptions = { contextKey: input.sessionKey, signal: controller.signal };
     const work = (async () => {
       const values = await deps.loadConfig();
+      routed = !!values.fallbackEndpoints?.length && !!deps.allowFallback?.(input.sessionKey);
       if (!displayTranslationDirectionEnabled(values, input.direction)) {
         // Matching display switch off: the renderer keeps the original text.
         return { text: input.text };
@@ -1422,7 +1442,6 @@ interface CacheKeyInput {
   direction: TranslateDirection;
   pair: LanguagePair;
   systemPrompt: string;
-  route?: string;
   endpointBaseUrl: string;
   endpointModel: string;
   endpointProtocol: string;
@@ -1451,7 +1470,6 @@ function cacheKey(input: CacheKeyInput): string {
     direction: input.direction,
     source: input.pair.source,
     target: input.pair.target,
-    route: input.route,
     baseUrl: digest(input.endpointBaseUrl),
     model: digest(input.endpointModel),
     protocol: input.endpointProtocol,
@@ -1483,7 +1501,6 @@ function promptDisplayKey(
     direction: "user-to-agent",
     pair,
     systemPrompt: resolveTranslationSystemPrompt(values, pair),
-    route: routeDigest(values),
     endpointBaseUrl: values.endpointBaseUrl,
     endpointModel: values.endpointModel,
     endpointProtocol: values.endpointProtocol,

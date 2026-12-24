@@ -90,7 +90,7 @@ import {
   type TranslateSettingsValues,
 } from "../shared/translate";
 import { createStepTracer } from "./memory-probe";
-import { createClaudeHiddenTranslationBackend } from "./claude-translation-backend";
+import { createClaudeHiddenTranslationBackend, resolveHiddenOptions } from "./claude-translation-backend";
 import type { TranslationBackend } from "./translation-backend";
 import { withTimeout } from "./with-timeout";
 
@@ -875,16 +875,9 @@ async function openSession(
     translationBackend: createClaudeHiddenTranslationBackend({
       queryFactory: context.queryFactory,
       optionsFactory: () => {
-        // Match the main query's credentials and gateway without inheriting
-        // tool permissions, hooks, plugins, or arbitrary CLI flags.
-        const { env, model } = resolveProviderOptions(session.config).settings as Extract<Options["settings"], object>;
-        return {
-          cwd: session.config.cwd,
-          env: { ...process.env, ...omitTranslationBridgeEnv(session.config.env) },
-          settings: { env, model },
-          ...(session.desiredModel !== null ? { model: session.desiredModel } : {}),
-          ...(executable !== null ? { pathToClaudeCodeExecutable: executable } : {}),
-        };
+        const { settings, spread } = resolveProviderOptions(session.config);
+        return resolveHiddenOptions(session.config.cwd, session.config.env, settings, spread.extraArgs,
+          session.desiredModel, executable);
       },
     }),
     translatedSystemPrompt,
@@ -1741,7 +1734,7 @@ function isImageMimeType(
 function translationOptions(session: ClaudeSession, values: TranslateSettingsValues) {
   return {
     contextKey: session.contextKey,
-    promptBackend: values.useClaudeHiddenTranslation === false ? undefined : session.translationBackend,
+    promptBackend: values.claudePromptTranslationOptIn === true ? session.translationBackend : undefined,
     signal: session.translationAbort.signal,
   };
 }

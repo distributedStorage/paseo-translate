@@ -282,19 +282,98 @@ describe("fail-closed prompt path joining a display translation", () => {
   it("keeps its own timeout as the hard bound", async () => {
     const calls: HeldCall[] = [];
     const never = new Promise<void>(() => undefined);
-    const deps = sharedDeps(
-      heldFetch(calls, never, (text) => text),
-      settingsValues({ translationTimeoutMs: 200 }),
-    );
-    const translator = createTranslator(deps);
+    const deps = sharedDeps(heldFetch(calls, never, (text) => text));
+    // Keep the display alive past the prompt deadline. A stream timeout
+    // should not race this test or need a redundant unary retry.
+    const translator = createTranslator({ ...deps, loadConfig: async () => settingsValues({ translationTimeoutMs: 200 }) });
     const manager = createTranslateStreamManager(deps, { coalesceDelayMs: 0 });
-    await manager.start({ text: "Hallo", direction: "user-to-agent", sessionKey: "a" });
+    const { jobId } = await manager.start({ text: "Hallo", direction: "user-to-agent", sessionKey: "a" });
     await until(() => calls.length === 1);
     const startedAt = Date.now();
     await expect(translator.translate("Hallo", "user-to-agent", { contextKey: "a" })).rejects.toThrow(
       "waiting for a running translation",
     );
     expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.signal?.aborted).toBe(false);
+    manager.cancel({ jobId });
     manager.dispose();
+  });
+});
+
+describe("a live prompt joining interrupted display output", () => {
+  it.each([false, true])("replaces partial output once using a fresh unary answer (backup: %s)", async (withBackup) => {
+    const gate = deferred();
+    const fetchFn = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+      const body = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'));
+          await gate.promise;
+          controller.error(new TypeError("connection reset"));
+        },
+      });
+      return new Response(body as unknown as ConstructorParameters<typeof Response>[0], {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }).mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "fresh answer" } }] }));
+    const deps = sharedDeps(fetchFn, settingsValues({
+      fallbackEndpoints: withBackup
+        ? [{ baseUrl: "https://backup.example", model: "b", apiKey: "", protocol: "chat-completions" }]
+        : [],
+    }));
+    deps.allowFallback = () => true;
+    const join = vi.spyOn(deps.inflight!, "join");
+    const translator = createTranslator(deps);
+    const text = "Bitte repariere die Tests";
+    const opts = { contextKey: "agent" };
+    const partials: string[] = [];
+    const display = translator.translateStream(text, "user-to-agent", (delta) => partials.push(delta), opts);
+    await until(() => partials.length === 1);
+    const prompt = translator.translate(text, "user-to-agent", { ...opts, priority: true });
+    await until(() => join.mock.calls.some(([, options]) => Boolean(options?.recover)));
+    gate.resolve();
+    await expect(Promise.all([display, prompt])).resolves.toEqual(["fresh answer", "fresh answer"]);
+    expect(partials).toEqual(["partial"]);
+    expect(fetchFn.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).stream)).toEqual([true, false]);
+    await expect(translator.getCachedTranslation(text, "user-to-agent", opts)).resolves.toBe("fresh answer");
+    expect(deps.inflight!.stats().entries).toBe(0);
+  });
+
+  it("drops the repair attempt when the submitting prompt leaves before the stream breaks", async () => {
+    const registry = createTranslationInflightRegistry();
+    const gate = deferred();
+    const display = registry.start("key", async ({ progress }) => {
+      progress("partial");
+      await gate.promise;
+      throw Object.assign(new Error("connection lost"), { name: "TranslationStreamInterrupted" });
+    }, { display: true });
+    const stop = new AbortController();
+    const recover = vi.fn(async () => "unexpected");
+    const prompt = registry.join("key", { recover, signal: stop.signal })!;
+    stop.abort();
+    await expect(prompt).rejects.toThrow("canceled");
+    gate.resolve();
+    await expect(display).rejects.toThrow("connection lost");
+    expect(recover).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    new Error("Translation endpoints unavailable (HTTP 503)"),
+    new Error("Translation endpoint returned HTTP 401"),
+    new Error("Translation endpoint stream exceeded 100 bytes"),
+    Object.assign(new Error("canceled"), { name: "LlmRequestCanceledError" }),
+  ])("does not replay a non-recoverable failure: %s", async (error) => {
+    const registry = createTranslationInflightRegistry();
+    const gate = deferred();
+    const display = registry.start("key", async ({ progress }) => {
+      progress("partial");
+      await gate.promise;
+      throw error;
+    }, { display: true });
+    const recover = vi.fn(async () => "unexpected");
+    const prompt = registry.join("key", { recover })!;
+    gate.resolve();
+    await expect(Promise.all([display, prompt])).rejects.toBe(error);
+    expect(recover).not.toHaveBeenCalled();
   });
 });

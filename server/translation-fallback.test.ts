@@ -152,3 +152,85 @@ it("compacts Claude context through the backup when primary quota runs out", asy
   expect(fetchFn.mock.calls[1]?.[0]).toBe(backup.baseUrl + "/chat/completions");
   expect(context.snapshot("claude", "user-to-agent", { hardCapChars: 100 }).memory).toBe("translated");
 });
+
+it("preserves completed translations and the prompt cache epoch after adding or moving backups", async () => {
+  const { createTranslationSessionManager } = await import("./translation-session");
+  const sessionManager = createTranslationSessionManager();
+  const settings = translateSettings.schema.parse({ endpointBaseUrl: primary.baseUrl, endpointModel: primary.model,
+    translationContextEnabled: true, agentLanguage: "en", userLanguage: "zh-CN" });
+  const loadConfig = async () => settings;
+  const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () =>
+    Response.json({ output: [{ type: "message", content: [{ type: "output_text", text: "done" }] }] }));
+  const translator = createTranslator({ loadConfig, fetchFn, sessionManager, allowFallback: () => true,
+    context: createTranslationContextManager({ loadConfig, sweepIntervalMs: 0 }) });
+  const request = () => translator.translate("review this", "agent-to-user", { contextKey: "agent" });
+  expect(await request()).toBe("done");
+  const epoch = sessionManager.getOrCreate("agent").cacheEpoch;
+  settings.fallbackEndpoints = [backup, { ...backup, model: "another" }];
+  expect(await request()).toBe("done");
+  settings.fallbackEndpoints.reverse();
+  expect(await request()).toBe("done");
+  expect(fetchFn).toHaveBeenCalledTimes(1);
+  expect(sessionManager.getOrCreate("agent").cacheEpoch).toBe(epoch);
+});
+
+it("keeps a live session authorized after more than 512 other agents", async () => {
+  const { createTranslationScope } = await import("./translation-scope");
+  const scope = createTranslationScope();
+  scope.record("live", "translate-claude");
+  for (let i = 0; i < 550; i++) scope.record(String(i), "translate-claude");
+  expect(scope.allowFallback("live")).toBe(true);
+  scope.close("live");
+  expect(scope.allowFallback("live")).toBe(false);
+});
+
+it("switches after a buffered partial but never commits a failed stream", async () => {
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(
+    'data: {"type":"response.output_text.delta","delta":"partial"}\n\ndata: {"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}\n\n',
+    { headers: { "content-type": "text/event-stream" } },
+  )).mockResolvedValueOnce(ok());
+  const client = createTranslationClient(primary, [backup], { fetchFn });
+  expect(await completeStreamFirst(client, messages, undefined, { buffered: true })).toBe("translated");
+  expect(fetchFn).toHaveBeenCalledTimes(2);
+});
+
+it("does not replay malformed JSON through a second pass", async () => {
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}));
+  const error = await completeStreamFirst(createTranslationClient(primary, [backup], { fetchFn }), messages)
+    .catch((err: Error) => err);
+  expect(classifyTranslationError(error)).toBe("fatal");
+  expect(fetchFn).toHaveBeenCalledTimes(1);
+});
+
+it("does not cut a healthy primary's timeout when four backups are configured", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async (_, init) => new Promise((resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("timeout")));
+      setTimeout(() => resolve(Response.json({ output: [{ type: "message",
+        content: [{ type: "output_text", text: "slow success" }] }] })), 2500);
+    }));
+    const client = createTranslationClient(primary, Array(4).fill(backup), { fetchFn });
+    const result = client.complete(messages);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(await result).toBe("slow success");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
+});
+
+it("never joins another provider's in-flight fallback route when context is off", async () => {
+  const { createTranslationInflightRegistry } = await import("./translation-inflight");
+  const inflight = createTranslationInflightRegistry();
+  const loadConfig = async () => translateSettings.schema.parse({
+    endpointBaseUrl: primary.baseUrl, endpointModel: primary.model, fallbackEndpoints: [backup],
+    userLanguage: "zh-CN", agentLanguage: "en", translationContextEnabled: false,
+  });
+  const fetchFn = vi.fn<typeof fetch>().mockImplementation(async url =>
+    String(url).includes("backup.example") ? ok() : new Response("", { status: 429 }));
+  const tr = createTranslator({ inflight, loadConfig, fetchFn, allowFallback: key => key === "claude" });
+  const [a,b] = await Promise.allSettled(["claude","other"].map(contextKey =>
+    tr.translate("hello there", "agent-to-user", { contextKey })));
+  expect(a.status).toBe("fulfilled");
+  expect(b.status).toBe("rejected");
+  expect(fetchFn).toHaveBeenCalledTimes(3);
+});

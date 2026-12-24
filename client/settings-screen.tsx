@@ -58,7 +58,7 @@ interface Draft {
   translateReasoning: boolean;
   translateAllTimelines: boolean;
   translationContextEnabled: boolean;
-  useClaudeHiddenTranslation: boolean;
+  claudePromptTranslationOptIn: boolean;
   uiLanguage: UiLanguageSetting;
   innerAgentEnv: ReadySettings["values"]["innerAgentEnv"];
 }
@@ -92,7 +92,7 @@ function draftFrom(settings: ReadySettings): Draft {
     translateReasoning: values.translateReasoning,
     translateAllTimelines: values.translateAllTimelines,
     translationContextEnabled: values.translationContextEnabled,
-    useClaudeHiddenTranslation: values.useClaudeHiddenTranslation ?? true,
+    claudePromptTranslationOptIn: values.claudePromptTranslationOptIn === true,
     uiLanguage: values.uiLanguage,
     innerAgentEnv: values.innerAgentEnv,
   };
@@ -305,7 +305,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
     [patch],
   );
   const toggleClaudeHiddenTranslation = useCallback(
-    (useClaudeHiddenTranslation: boolean) => patch({ useClaudeHiddenTranslation }),
+    (claudePromptTranslationOptIn: boolean) => patch({ claudePromptTranslationOptIn }),
     [patch],
   );
   const togglePrompts = useCallback(
@@ -411,7 +411,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
         translateReasoning: active.translateReasoning,
         translateAllTimelines: active.translateAllTimelines,
         translationContextEnabled: active.translationContextEnabled,
-        useClaudeHiddenTranslation: active.useClaudeHiddenTranslation,
+        claudePromptTranslationOptIn: active.claudePromptTranslationOptIn,
         translationContextIdleMinutes: contextIdleMinutes,
         translationContextMaxChars: contextMaxChars,
         uiLanguage: active.uiLanguage,
@@ -758,7 +758,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
               <SettingsSwitch
                 label={t("claudeHiddenTranslation")}
                 hint={t("claudeHiddenTranslationHint")}
-                value={active.useClaudeHiddenTranslation}
+                value={active.claudePromptTranslationOptIn}
                 onValueChange={toggleClaudeHiddenTranslation}
                 disabled={settings.saving || !active.translatePrompts}
               />

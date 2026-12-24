@@ -211,8 +211,12 @@ export default function contribute(server: PluginServerContext) {
     return { ...request, config: { ...request.config, providerOptions: { ...options,
       [CLAUDE_CACHE_OPTIONS_KEY]: options[CLAUDE_CACHE_OPTIONS_KEY] ?? defaults.values } } };
   });
-  const offCacheArchive = server.on("agent.archived", ({ agent }) => cacheCoordinator.suspend(agent.id));
-  const offCacheClose = server.on("agent.closed", ({ agent }) => cacheCoordinator.suspend(agent.id));
+  function suspend(id: string) {
+    scope.close(id);
+    cacheCoordinator.suspend(id);
+  }
+  const offCacheArchive = server.on("agent.archived", ({ agent }) => suspend(agent.id));
+  const offCacheClose = server.on("agent.closed", ({ agent }) => suspend(agent.id));
   handleTraced(server, step, claudeCacheStatusRpc, ({ agentId }) => cacheCoordinator.status(agentId));
   handleTraced(server, step, claudeCacheConfigureRpc, ({ agentId, preferences }) =>
     cacheCoordinator.configure(agentId, preferences));
@@ -226,11 +230,12 @@ export default function contribute(server: PluginServerContext) {
     return { ...request, env: { ...request.env, [TRANSLATE_AGENT_ID_ENV]: request.agentId } };
   });
   server.registerProvider(withNotificationTranslation(createTranslateProvider(deps), deps));
-  server.registerProvider(withNotificationTranslation(createTranslateClaudeProvider({ ...deps, allowFallback: () => true, forkCoordinator, cacheCoordinator }), deps));
+  const displayDeps = { ...deps, allowFallback: scope.allowFallback };
+  const claude = createTranslateClaudeProvider({ ...displayDeps, forkCoordinator, cacheCoordinator });
+  server.registerProvider(withNotificationTranslation(claude, displayDeps));
   handleTraced(server, step, forkClaudeSessionRpc, createClaudeSessionForkHandler({ coordinator: forkCoordinator }));
   server.registerProvider(withNotificationTranslation(createTranslateCodexProvider(deps), deps));
   // Display RPCs are shared. Only opt in for Claude sessions identified by the host.
-  const displayDeps = { ...deps, allowFallback: scope.allowFallback };
   const translate = createTranslateHandler(displayDeps);
   handleTraced(server, step, translateTextRpc, async (input, context) => {
     if ((await loadConfig()).fallbackEndpoints?.length) await scope.resolve(input.sessionKey, context);

@@ -5,7 +5,6 @@
  * route. One attempt per call; the caller owns the failure policy.
  */
 
-import { isPermanentTranslationHttpRefusal, TRANSLATION_ROUTE_FAILED } from "../shared/translation-retry";
 import { createSizeWatch, createStepTracer } from "./memory-probe";
 
 const step = createStepTracer();
@@ -21,12 +20,12 @@ export interface ChatMessage {
 export type LlmEndpointProtocol = "responses" | "chat-completions";
 
 export interface LlmEndpointConfig {
+  /** Non-Claude gateways may signal completion by clean EOF. */
+  allowLegacyEof?: boolean;
   baseUrl: string;
   apiKey: string;
   model: string;
   timeoutMs: number;
-  /** With ordered routes only the initial wait is divided between endpoints. */
-  streamIdleMs?: number;
   /** OpenAI-compatible reasoning effort; omit or "default" to send none. */
   reasoningEffort?: string;
   protocol: LlmEndpointProtocol;
@@ -41,6 +40,10 @@ export interface LlmEndpointConfig {
 
 /** Per-request options shared by `complete` and `stream`. */
 export interface LlmRequestOptions {
+  /** Absolute request deadline, in milliseconds since the epoch. */
+  deadline?: number;
+  /** Deltas are buffered internally, never published to the caller. */
+  buffered?: boolean;
   /**
    * Caller cancellation. Aborting tears down the HTTP request (so a
    * streaming endpoint stops generating) and rejects with
@@ -70,26 +73,110 @@ export function isTranslationCanceled(error: unknown): boolean {
 }
 
 export class EndpointUnavailable extends Error {
-  constructor(message: string, readonly reason: string, cause?: unknown) {
-    super(message, { cause });
+  readonly name = "EndpointUnavailable";
+  constructor(message: string, readonly reason: string) {
+    super(message);
   }
 }
 
-function httpError(status: number, body: string, message: string): Error {
+export class StreamRefusedError extends Error {
+  readonly name = "StreamRefusedError";
+}
+
+export class InvalidCompletionError extends Error {
+  readonly name = "InvalidCompletionError";
+  constructor(message: string) {
+    super("Invalid translation response: " + message);
+  }
+}
+
+type JsonFields = Record<string, unknown>;
+
+function fields(value: unknown): JsonFields {
+  return value && typeof value === "object" ? value as JsonFields : {};
+}
+
+/** Gemini proxies sometimes wrap their Google RPC error in a one-element array. */
+function failureReason(value: unknown): string | undefined {
+  const payload = fields(Array.isArray(value) ? value[0] : value);
+  const error = fields(fields(payload.response).error ?? payload.error ?? payload);
+  for (const code of [error.code, error.status, error.type]) {
+    switch (code) {
+      case "insufficient_quota":
+      case "billing_hard_limit_reached":
+      case "insufficient_balance":
+      case "RESOURCE_EXHAUSTED":
+      case "rate_limit_exceeded":
+      case 402:
+      case 429:
+        return "quota exceeded";
+      case "UNAVAILABLE":
+      case "DEADLINE_EXCEEDED":
+      case "server_error":
+      case 408:
+      case 500:
+      case 502:
+      case 503:
+      case 504:
+        return "service unavailable";
+    }
+  }
+  return undefined;
+}
+
+function httpError(status: number, body: string, stream = false): Error {
+  // Do not echo response bodies. A gateway can quote the Authorization header or user text.
+  const message = `Translation endpoint returned HTTP ${status}`;
   if (status === 402 || status === 408 || status === 429 || status >= 500) {
     return new EndpointUnavailable(message, `HTTP ${status}`);
   }
-  if (status === 400 || status === 403) {
+  if (status === 400 || status === 403 || status === 422) {
+    let reason;
     try {
-      const code = JSON.parse(body)?.error?.code;
-      if (["insufficient_quota", "billing_hard_limit_reached", "insufficient_balance"].includes(code)) {
-        return new EndpointUnavailable(message, "billing");
-      }
+      reason = failureReason(JSON.parse(body));
     } catch {
-      // Unstructured client errors must not send the text to a different service.
+      // Plain-text refusals can still identify an unsupported stream flag.
+    }
+    if (reason) return new EndpointUnavailable(message, reason);
+    if (stream && status !== 403 && /\bstream(?:ing)?\b/i.test(body)
+      && /unsupported|not (?:supported|allowed|permitted)|does not support|unknown (?:field|parameter)|must be false|disabled/i.test(body)) {
+      return new StreamRefusedError(`Translation endpoint refused the stream (HTTP ${status})`);
     }
   }
   return new Error(message);
+}
+
+/** A 200 response may itself carry a failed API request or truncated generation. */
+function validatePayload(value: unknown, event?: string): void {
+  const payload = fields(Array.isArray(value) ? value[0] : value);
+  const response = fields(payload.response ?? payload);
+  const finish = Array.isArray(payload.choices) ? payload.choices[0]?.finish_reason : undefined;
+  const failed = event === "error" || event === "response.failed" || event === "response.incomplete"
+    || event === "response.cancelled" || response.error || payload.error || response.incomplete_details
+    || response.status === "failed" || response.status === "incomplete" || response.status === "cancelled"
+    || (finish != null && finish !== "stop");
+  if (!failed) return;
+  const reason = failureReason(value);
+  if (reason) throw new EndpointUnavailable("Translation endpoint reported " + reason, reason);
+  throw new InvalidCompletionError("endpoint reported an unsuccessful completion");
+}
+
+function parseCompletion(protocol: LlmEndpointProtocol, body: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    throw new InvalidCompletionError("unexpected response");
+  }
+  validatePayload(parsed, String(fields(parsed).type));
+  if (protocol === "responses" && fields(parsed).status != null && fields(parsed).status !== "completed") {
+    throw new InvalidCompletionError("response did not complete");
+  }
+  const content = readResponseText(protocol, parsed);
+  if (typeof content !== "string" || content.trim().length === 0) {
+    throw new InvalidCompletionError("no message text");
+  }
+  return content;
 }
 
 export interface LlmClient {
@@ -122,9 +209,12 @@ export function createLlmClient(
   async function postCompletions(
     messages: readonly ChatMessage[],
     stream: boolean,
-    signal: AbortSignal | undefined,
-  ): Promise<{ response: Response; url: string; release: () => void; touch: () => void; abort: () => void }> {
+    request?: LlmRequestOptions,
+  ): Promise<{ response: Response; release: () => void; touch: () => void; abort: () => void }> {
+    const signal = request?.signal;
     if (signal?.aborted) throw new LlmRequestCanceledError();
+    const remaining = (request?.deadline ?? Infinity) - Date.now();
+    if (remaining <= 0) throw new EndpointUnavailable("Translation deadline reached", "timeout");
     const path = config.protocol === "responses" ? "/responses" : "/chat/completions";
     const url = `${config.baseUrl.replace(/\/+$/, "")}${path}`;
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -133,7 +223,7 @@ export function createLlmClient(
     // The abort signal covers the response body too: a slow endpoint that
     // sends headers and then stalls must not hang the caller. `touch`
     // re-arms it; only the streaming reader calls it, per SSE data event.
-    let timer = setTimeout(() => controller.abort(), config.timeoutMs);
+    let timer = setTimeout(() => controller.abort(), Math.min(config.timeoutMs, remaining));
     const onCallerAbort = () => controller.abort();
     signal?.addEventListener("abort", onCallerAbort, { once: true });
     const release = () => {
@@ -142,7 +232,8 @@ export function createLlmClient(
     };
     const touch = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => controller.abort(), config.streamIdleMs ?? config.timeoutMs);
+      const budget = request?.buffered ? (request.deadline ?? Infinity) - Date.now() : Infinity;
+      timer = setTimeout(() => controller.abort(), Math.min(config.timeoutMs, budget));
     };
     try {
       const body = config.protocol === "responses"
@@ -155,6 +246,7 @@ export function createLlmClient(
       createSizeWatch({ label: "llm.req" }).report(payload.length, `stream=${stream}`);
       const donePost = step.start("http.post", `chars=${payload.length} stream=${stream}`);
       const response = await fetchFn(url, {
+        redirect: "manual",
         method: "POST",
         headers,
         body: payload,
@@ -163,15 +255,17 @@ export function createLlmClient(
         // fetch-side signal type.
         signal: controller.signal as unknown as RequestInit["signal"],
       }).finally(donePost);
-      return { response, url, release, touch, abort: () => controller.abort() };
+      return { response, release, touch, abort: () => controller.abort() };
     } catch (error) {
       release();
       if (signal?.aborted) throw new LlmRequestCanceledError();
-      const code = (error as { cause?: { code?: string } })?.cause?.code;
-      if (code && /CERT|TLS|SSL/.test(code)) throw new Error("Translation endpoint TLS validation failed");
+      const code = fields(fields(error).cause).code ?? fields(error).code;
+      if (typeof code === "string" && /CERT|TLS|SSL|ERR_INVALID/.test(code)) {
+        throw new InvalidCompletionError("check endpoint URL, headers and TLS configuration");
+      }
       throw new EndpointUnavailable(
-        `Translation endpoint request failed after ${config.timeoutMs}ms (${url}): ${describeError(error)}`,
-        controller.signal.aborted ? "timeout" : "network", error,
+        `Translation endpoint request failed: ${describeNetworkError(error)}`,
+        controller.signal.aborted ? "timeout" : "network",
       );
     }
   }
@@ -179,7 +273,7 @@ export function createLlmClient(
   return {
     async complete(messages, requestOptions) {
       const signal = requestOptions?.signal;
-      const { response, url, release, abort } = await postCompletions(messages, false, signal);
+      const { response, release, abort } = await postCompletions(messages, false, requestOptions);
       let body: string;
       const status = response.status;
       const ok = response.ok;
@@ -192,11 +286,11 @@ export function createLlmClient(
       } catch (error) {
         abort();
         if (signal?.aborted) throw new LlmRequestCanceledError();
-        if (!ok) throw httpError(status, "", `Translation endpoint returned HTTP ${status}`);
+        if (!ok) throw httpError(status, "");
         if (error instanceof Error && error.message.startsWith("Translation endpoint response exceeded")) throw error;
         throw new EndpointUnavailable(
-          `Translation endpoint request failed after ${config.timeoutMs}ms (${url}): ${describeError(error)}`,
-          "response interrupted", error,
+          `Translation endpoint request failed: ${describeNetworkError(error)}`,
+          "response interrupted",
         );
       } finally {
         release();
@@ -206,33 +300,17 @@ export function createLlmClient(
           // Already closed or errored; the abort above owns failed teardown.
         }
       }
-      if (!ok) {
-        throw httpError(status, body, `Translation endpoint returned HTTP ${status}: ${excerpt(body)}`);
-      }
-      let content: unknown;
-      try {
-        const parsed: unknown = JSON.parse(body);
-        content = readResponseText(config.protocol, parsed);
-      } catch (error) {
-        throw new Error(`Translation endpoint returned an unexpected response: ${excerpt(body)}`, {
-          cause: error,
-        });
-      }
-      if (typeof content !== "string" || content.length === 0) {
-        throw new Error(`Translation endpoint returned no message text: ${excerpt(body)}`);
-      }
-      return content;
+      if (!ok) throw httpError(status, body);
+      return parseCompletion(config.protocol, body);
     },
 
     async stream(messages, onDelta, requestOptions) {
       const signal = requestOptions?.signal;
-      const { response, url, release, touch, abort } = await postCompletions(messages, true, signal);
+      const { response, release, touch, abort } = await postCompletions(messages, true, requestOptions);
       try {
         if (!response.ok) {
           const body = await readBoundedResponseText(response).catch(() => "");
-          throw httpError(response.status, body,
-            `Translation endpoint refused the stream (HTTP ${response.status}): ${excerpt(body)}`,
-          );
+          throw httpError(response.status, body, true);
         }
         if (response.body === null) {
           throw new EndpointUnavailable("Translation endpoint returned an empty stream", "empty stream");
@@ -243,26 +321,18 @@ export function createLlmClient(
         const contentType = response.headers.get("content-type") ?? "";
         if (!contentType.includes("text/event-stream")) {
           const doneBody = step.start("http.body", "non-sse");
-          const body = await readBoundedResponseText(response).finally(doneBody);
+          const body = await readBoundedResponseText(response).catch((error) => {
+            if (error instanceof Error && error.message.startsWith("Translation endpoint response exceeded")) throw error;
+            throw new EndpointUnavailable("Translation endpoint response interrupted", "response interrupted");
+          }).finally(doneBody);
           createSizeWatch({ label: "llm.resp" }).report(body.length, "non-sse");
-          let content: unknown;
-          try {
-            content = readResponseText(config.protocol, JSON.parse(body));
-          } catch (error) {
-            throw new Error(
-              `Translation endpoint returned an unexpected response: ${excerpt(body)}`,
-              { cause: error },
-            );
-          }
-          if (typeof content !== "string" || content.length === 0) {
-            throw new Error(`Translation endpoint returned no message text: ${excerpt(body)}`);
-          }
+          const content = parseCompletion(config.protocol, body);
           onDelta(content);
           return content;
         }
         try {
           // Metadata alone cannot consume the time reserved for later providers.
-          let waitingForText = config.streamIdleMs !== undefined;
+          let waitingForText = requestOptions?.deadline !== undefined;
           return await readSseDeltas(
             response.body,
             (delta) => {
@@ -272,15 +342,16 @@ export function createLlmClient(
               }
               onDelta(delta);
             },
-            (parsed) => readStreamDelta(config.protocol, parsed),
+            config.protocol,
             () => { if (!waitingForText) touch(); },
+            config.allowLegacyEof,
           );
         } catch (error) {
           if (signal?.aborted) throw new LlmRequestCanceledError();
           if (error instanceof Error && error.name === "AbortError") {
             throw new EndpointUnavailable(
-              `Translation endpoint stream stalled for ${config.timeoutMs}ms (${url})`,
-              "stream timeout", error,
+              `Translation endpoint stream stalled for ${config.timeoutMs}ms`,
+              "stream timeout",
             );
           }
           throw error;
@@ -390,6 +461,7 @@ interface ChatCompletionChunkShape {
 interface ResponsesOutputShape {
   output?: Array<{
     type?: unknown;
+    status?: unknown;
     content?: Array<{ type?: unknown; text?: unknown }>;
   }>;
 }
@@ -408,9 +480,12 @@ function readResponseText(protocol: LlmEndpointProtocol, parsed: unknown): unkno
   // several, their texts join verbatim (no separator invented here).
   let text = "";
   for (const item of output) {
-    if (item.type !== "message" || !Array.isArray(item.content)) continue;
+    if (!item || item.type !== "message" || !Array.isArray(item.content)) continue;
+    if (item.status != null && item.status !== "completed") {
+      throw new InvalidCompletionError("message did not complete");
+    }
     for (const part of item.content) {
-      if (part.type === "output_text" && typeof part.text === "string") text += part.text;
+      if (part?.type === "output_text" && typeof part.text === "string") text += part.text;
     }
   }
   return text.length > 0 ? text : undefined;
@@ -450,8 +525,9 @@ const SSE_MAX_DURATION_MS = 10 * 60_000;
 async function readSseDeltas(
   body: NonNullable<Response["body"]>,
   onDelta: (delta: string) => void,
-  readDelta: (parsed: unknown) => string | undefined,
+  protocol: LlmEndpointProtocol,
   onChunk: () => void,
+  allowLegacyEof = false,
 ): Promise<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -464,6 +540,24 @@ async function readSseDeltas(
   const doneLoop = step.start("sse.loop");
   let buffer = "";
   let accumulated = "";
+  let completed = false;
+  const readDelta = (parsed: unknown, eventName: string): string | undefined => {
+    if (parsed === "[DONE]") {
+      completed = true;
+      return;
+    }
+    if (!parsed || typeof parsed !== "object") throw new InvalidCompletionError("malformed stream frame");
+    const event = fields(parsed);
+    const type = typeof event.type === "string" ? event.type : eventName;
+    validatePayload(event, type);
+    if (type !== eventName && eventName) validatePayload(event, eventName);
+    const delta = readStreamDelta(protocol, parsed);
+    if (completed && delta) throw new InvalidCompletionError("text after stream completion");
+    if (type === "response.completed" || (Array.isArray(event.choices) && event.choices[0]?.finish_reason === "stop")) {
+      completed = true;
+    }
+    return delta;
+  };
   let eventCount = 0;
   let receivedBytes = 0;
   const startedAt = Date.now();
@@ -485,7 +579,7 @@ async function readSseDeltas(
       const doneRead = step.start("sse.read");
       const { done, value } = await reader.read().catch((error) => {
         if (error instanceof Error && error.name === "AbortError") throw error;
-        throw new EndpointUnavailable("Translation stream interrupted", "connection lost", error);
+        throw new EndpointUnavailable("Translation stream interrupted", "connection lost");
       }).finally(doneRead);
       if (value !== undefined) {
         receivedBytes += value.byteLength;
@@ -554,9 +648,10 @@ async function readSseDeltas(
         await yieldToEventLoop().finally(doneYield);
       }
     }
-    if (accumulated.length === 0) {
+    if (!accumulated.trim()) {
       throw new EndpointUnavailable("Translation endpoint streamed no message text", "empty stream");
     }
+    if (!completed && !allowLegacyEof) throw new EndpointUnavailable("Translation stream ended before completion", "connection lost");
     return accumulated;
   } finally {
     doneLoop();
@@ -617,7 +712,7 @@ async function readBoundedResponseText(response: Response): Promise<string> {
  */
 function consumeSseEvents(
   buffer: string,
-  readDelta: (parsed: unknown) => string | undefined,
+  readDelta: (parsed: unknown, eventName: string) => string | undefined,
   onEvent: () => void,
   onData: (data: string) => void,
   budget = Number.POSITIVE_INFINITY,
@@ -632,25 +727,30 @@ function consumeSseEvents(
     processed += 1;
     if (event.length === 0) continue;
     let payload = "";
+    let eventName = "";
     let hasData = false;
     for (const line of event.split(/\r\n|\r|\n/)) {
       const trimmed = line.trim();
+      if (trimmed.startsWith("event:")) eventName = trimmed.slice(6).trim();
       if (!trimmed.startsWith("data:")) continue;
       const value = trimmed.slice("data:".length).trim();
       // `data:` lines of one event join with a newline before parsing.
       payload = hasData ? `${payload}\n${value}` : value;
       hasData = true;
     }
-    if (!hasData || payload === "[DONE]") continue;
+    if (!hasData) continue;
+    if (payload === "[DONE]") {
+      readDelta(payload, eventName);
+      continue;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload);
     } catch {
-      // A gateway heartbeat or malformed data frame; not translation text.
-      continue;
+      throw new InvalidCompletionError("malformed stream frame");
     }
     onEvent();
-    const delta = readDelta(parsed);
+    const delta = readDelta(parsed, eventName);
     // Consumer failures are not JSON errors: propagate them so the request
     // is aborted instead of continuing to allocate behind a failed caller.
     if (delta !== undefined) onData(delta);
@@ -679,19 +779,18 @@ function findEventBoundary(buffer: string): { index: number; length: number } | 
   return null;
 }
 
-function excerpt(body: string): string {
-  const flattened = body.replace(/\s+/g, " ").trim();
-  return flattened.length > 300 ? `${flattened.slice(0, 300)}…` : flattened;
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/** Network errors may include an endpoint URL, request headers or a token. */
+function describeNetworkError(error: unknown): string {
+  const code = fields(fields(error).cause).code ?? fields(error).message;
+  return typeof code === "string" && /^(ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|ETIMEDOUT)$/.test(code)
+    ? code
+    : "endpoint down";
 }
 
 /**
  * Stream-first completion for paths that can use deltas or face long
  * generations: asks for SSE first and runs one plain completion inside the
- * same call only when the stream fails (the stream itself already tolerates
+ * same call only when the endpoint rejects streaming (it already tolerates
  * JSON answers to a stream request). Callers with no delta consumer and a
  * hard latency bound (the fail-closed prompt path) use `client.complete`
  * directly instead — for them a stream attempt is pure cost.
@@ -710,12 +809,9 @@ export async function completeStreamFirst(
     if (isTranslationCanceled(error) || options?.signal?.aborted) {
       throw isTranslationCanceled(error) ? error : new LlmRequestCanceledError();
     }
-    // A client-side refusal (4xx other than the timeout/rate-limit classes)
-    // cannot become a success by dropping `stream`: the same request body
-    // without the flag hits the same validator. Retrying it only doubles the
-    // bill and delays the failure, so surface it instead.
-    if (error instanceof Error && error.message.startsWith(TRANSLATION_ROUTE_FAILED)) throw error;
-    if (isPermanentTranslationHttpRefusal(error)) throw error;
+    // Only an explicit refusal of the stream flag justifies replaying the
+    // request as unary. Never restart a route after a partial or malformed 200.
+    if (!(error instanceof StreamRefusedError)) throw error;
     return client.complete(messages, options);
   }
 }

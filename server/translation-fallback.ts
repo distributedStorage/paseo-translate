@@ -1,6 +1,6 @@
 import { TRANSLATION_ROUTE_FAILED } from "../shared/translation-retry";
 import {
-  createLlmClient, isTranslationCanceled, LlmRequestCanceledError, EndpointUnavailable,
+  createLlmClient, isTranslationCanceled, LlmRequestCanceledError, EndpointUnavailable, StreamRefusedError,
   type ChatMessage, type LlmClient, type LlmEndpointConfig, type LlmRequestOptions,
 } from "./llm-client";
 
@@ -19,24 +19,39 @@ export function createTranslationClient(
     request?: LlmRequestOptions,
     onDelta?: (delta: string) => void,
   ): Promise<string> {
-    const deadline = Date.now() + primary.timeoutMs;
+    const deadline = Math.min(request?.deadline ?? Infinity, Date.now() + 2 * primary.timeoutMs);
     let emitted = false;
     for (const [index, endpoint] of endpoints.entries()) {
       if (request?.signal?.aborted) throw new LlmRequestCanceledError();
-      // Reserve time for later providers. Active streams keep their normal idle timeout.
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const timeoutMs = Math.max(1, Math.floor(remaining / (endpoints.length - index)));
-      const client = createLlmClient({ ...endpoint, timeoutMs, streamIdleMs: primary.timeoutMs }, options);
+      // Preserve a healthy primary's normal timeout regardless of list length.
+      if (deadline <= Date.now()) break;
+      const timeoutMs = index === 0 ? primary.timeoutMs
+        : Math.max(1, Math.min(primary.timeoutMs, Math.floor((deadline - Date.now()) / (endpoints.length - index))));
+      const client = createLlmClient({ ...endpoint, timeoutMs }, options);
+      const attempt = { ...request, deadline };
       try {
-        if (!onDelta) return await client.complete(messages, request);
-        return await client.stream(messages, (delta) => {
-          if (delta) emitted = true;
-          onDelta(delta);
-        }, request);
+        if (!onDelta) return await client.complete(messages, attempt);
+        try {
+          return await client.stream(messages, (delta) => {
+            if (delta && !request?.buffered) emitted = true;
+            onDelta(delta);
+          }, attempt);
+        } catch (error) {
+          if (!(error instanceof StreamRefusedError) || emitted) throw error;
+          // Retry just this endpoint without streaming, never the whole list.
+          return await client.complete(messages, attempt);
+        }
       } catch (error) {
         if (request?.signal?.aborted || isTranslationCanceled(error)) throw new LlmRequestCanceledError();
-        if (emitted) throw new Error(TRANSLATION_ROUTE_FAILED + " (stream interrupted)");
+        if (emitted) {
+          const failure = new Error(TRANSLATION_ROUTE_FAILED + " (stream interrupted)");
+          if (error instanceof EndpointUnavailable) failure.name = "TranslationStreamInterrupted";
+          throw failure;
+        }
+        // Misconfigured backups do not block the next configured service.
+        // A primary authentication error remains visible to the operator.
+        if (index > 0 && index + 1 < endpoints.length && error instanceof Error &&
+            /^Translation endpoint returned HTTP (401|404)$/.test(error.message)) continue;
         if (!(error instanceof EndpointUnavailable)) throw error;
         if (index === endpoints.length - 1) {
           throw new Error(TRANSLATION_ROUTE_FAILED + " (" + error.reason + ")");

@@ -1,5 +1,72 @@
-import type { SDKMessage, SDKUserMessage, Options } from "@anthropic-ai/claude-agent-sdk";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { stat } from "node:fs/promises";
+import { resolveSettings, type SDKMessage, type SDKUserMessage, type Options } from "@anthropic-ai/claude-agent-sdk";
+import { resolveClaudeConfigDir } from "./claude-project-dir";
+import { LlmRequestCanceledError } from "./llm-client";
+import { withTimeout } from "./with-timeout";
 import type { TranslationBackend, TranslationBackendRequest } from "./translation-backend";
+
+// Do not forward the daemon's environment (including unrelated provider keys).
+const launchKeys = new Set([
+  "HOME", "USERPROFILE", "PATH", "Path", "SystemRoot", "TMPDIR", "TEMP", "TMP", "LANG",
+  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+]);
+
+/** Keep the main account, without executing helpers or importing project instructions. */
+export async function resolveHiddenOptions(
+  cwd: string, sessionEnv: Record<string, string>, settings: Record<string, unknown>,
+  extraArgs: Options["extraArgs"], model: string | null, executable: string | null,
+): Promise<Options> {
+  const configDir = path.resolve(cwd, sessionEnv.CLAUDE_CONFIG_DIR || resolveClaudeConfigDir());
+  const custom = configDir !== path.resolve(resolveClaudeConfigDir());
+  const unsupported = () => new Error("Cannot isolate the Claude account for translation");
+  // resolveSettings reads the daemon user directory. Never silently substitute
+  // that account when the session uses settings from another directory.
+  if (custom) {
+    const userSettings = await stat(path.join(configDir, "settings.json")).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (userSettings) throw unsupported();
+  }
+  if (extraArgs && ("settings" in extraArgs || "setting-sources" in extraArgs)) throw unsupported();
+  const resolved = await withTimeout(resolveSettings({
+    cwd, settingSources: custom ? ["project", "local"] : ["user", "project", "local"],
+  }), 2000, "Claude account resolution timed out");
+  // Never promote untrusted project settings to privileged CLI launch flags.
+  if (resolved.sources.some(({ source, settings }) =>
+    (source === "project" || source === "local") && (settings.env || settings.apiKeyHelper || settings.model)
+  )) throw unsupported();
+  const effective = { ...resolved.effective, ...settings };
+  if (effective.apiKeyHelper || effective.proxyAuthHelper || effective.awsCredentialExport ||
+      effective.awsAuthRefresh || effective.gcpAuthRefresh || effective.policyHelper) throw unsupported();
+  const inline = { ...resolved.effective.env, ...(settings.env as Record<string, string> | undefined) };
+  function select(input: NodeJS.ProcessEnv): Record<string, string> {
+    const selected: Record<string, string> = {};
+    for (const [key, value] of Object.entries(input)) {
+      if (value === undefined) continue;
+      if (launchKeys.has(key)) selected[key] = value;
+      else if (/^(CLAUDE_CODE_USE_|ANTHROPIC_.*(BASE_URL|AUTH|TOKEN$|API_KEY)|CLAUDE_CODE_OAUTH_)/.test(key)) {
+        throw unsupported();
+      }
+    }
+    return selected;
+  }
+  if (inline.CLAUDE_CONFIG_DIR || inline.HOME || inline.USERPROFILE) throw unsupported();
+  return {
+    cwd: tmpdir(),
+    env: { ...select(process.env), ...select(sessionEnv), CLAUDE_CONFIG_DIR: configDir },
+    settings: { env: select(inline), model: effective.model },
+    ...(model !== null ? { model } : {}),
+    ...(executable !== null ? { pathToClaudeCodeExecutable: executable } : {}),
+  };
+}
 
 interface ClaudeQuery extends AsyncIterable<SDKMessage> {
   close?(): void;
@@ -8,19 +75,21 @@ interface ClaudeQuery extends AsyncIterable<SDKMessage> {
 /** Each request runs in a tool-free query owned by one open provider session. */
 export function createClaudeHiddenTranslationBackend(options: {
   queryFactory(params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): ClaudeQuery;
-  optionsFactory(): Options;
+  optionsFactory(): Options | Promise<Options>;
 }): TranslationBackend {
   const lifetime = new AbortController();
 
   async function run(request: TranslationBackendRequest): Promise<string> {
     const controller = new AbortController();
     const abort = () => controller.abort();
-    if (request.signal.aborted || lifetime.signal.aborted) throw new Error("Claude translation canceled");
+    if (request.signal.aborted || lifetime.signal.aborted) throw new LlmRequestCanceledError();
     request.signal.addEventListener("abort", abort, { once: true });
     lifetime.signal.addEventListener("abort", abort, { once: true });
     let query: ClaudeQuery | undefined;
     try {
-      const base = options.optionsFactory();
+      const pending = options.optionsFactory();
+      const base = pending instanceof Promise ? await pending : pending;
+      if (controller.signal.aborted) throw new LlmRequestCanceledError();
       query = options.queryFactory({
         prompt: { async *[Symbol.asyncIterator]() { yield toUserMessage(request.messages); } },
         options: {
@@ -32,14 +101,16 @@ export function createClaudeHiddenTranslationBackend(options: {
           tools: [],
           skills: [],
           strictMcpConfig: true,
-          settingSources: ["user"],
+          mcpServers: {},
+          canUseTool: async () => ({ behavior: "deny", message: "Translation has no tools" }),
+          settingSources: [],
           settings: { ...(typeof base.settings === "object" ? base.settings : {}), disableAllHooks: true },
           permissionMode: "dontAsk",
         },
       });
       let text = "";
       for await (const message of query) {
-        if (controller.signal.aborted) throw new Error("Claude translation canceled");
+        if (controller.signal.aborted) throw new LlmRequestCanceledError();
         if (isUnsafeMessage(message)) throw new Error("Claude translation session emitted a tool or permission event");
         if (message.type === "result") {
           if (message.subtype !== "success" || message.is_error) throw new Error("Claude translation failed");
@@ -53,6 +124,9 @@ export function createClaudeHiddenTranslationBackend(options: {
         if (delta) { text += delta; request.onDelta?.(delta); }
       }
       throw new Error("Claude translation ended without a result");
+    } catch (error) {
+      if (controller.signal.aborted) throw new LlmRequestCanceledError();
+      throw error;
     } finally {
       request.signal.removeEventListener("abort", abort);
       lifetime.signal.removeEventListener("abort", abort);
@@ -62,6 +136,7 @@ export function createClaudeHiddenTranslationBackend(options: {
 
   return {
     kind: "claude",
+    closedSignal: lifetime.signal,
     complete: run,
     stream: run,
     close: async () => lifetime.abort(),

@@ -32,14 +32,13 @@ user-language rendering of replies exists only in the app's plugin view.
 | Reasoning (agent thinking → you) | A separate client timeline transformer + renderer (`translated-reasoning`) with the same streaming job machinery, rendering muted so thoughts never look like replies | Opt-in via the **Translate thinking** setting (default off — thinking blocks are often long, so translating them doubles endpoint spend on auxiliary text) and additionally requires **Translate replies** (the server display path shares that gate). Same display-only failure policy as replies, plus a Show original / Show translation toggle |
 | Session titles (agent → you) | History-list titles render in your language: the direct providers translate Claude transcript titles and Codex thread names/previews, and the ACP proxy translates `session/list` result titles inbound. Exact prompt-time originals always restore from cache first (no endpoint call, even with display translation off or matching languages); anything else goes through display translation, sequentially, with over-long titles and ACP entries past 100 per frame left verbatim | Display only; per-title fail soft (a failed title keeps its original text, the listing never fails for this) |
 
-With session translation context enabled, **Translate (Claude Code)** tries an
-isolated Claude query for uncached prompts and answers to questions. It uses
-the session's model and Claude quota, with tools, MCP and hooks disabled.
-A failed query falls back to HTTP. Claude gets up to two thirds of the
-translation timeout and HTTP gets the remaining time. Turn off **Use Claude
-to translate Claude Code prompts** (`useClaudeHiddenTranslation: false`) to use
-HTTP directly. System prompts translated before the session opens and
-regular reply display translations still use HTTP.
+**Translate (Claude Code)** uses HTTP by default. With session translation
+context enabled, turn on **Use Claude to translate Claude Code prompts**
+(`claudePromptTranslationOptIn`) to try an isolated query for uncached prompts
+and answers to questions. It uses your Claude quota. Tools, MCP, skills and
+hooks are disabled. If account settings cannot be isolated or the query fails,
+translation uses HTTP. Claude gets at most half the configured timeout within
+the overall budget. System prompts and reply display still use HTTP.
 
 Slash-command frames keep their command word verbatim; only the free-text
 remainder is translated. Non-text content blocks (images) pass through
@@ -197,11 +196,15 @@ Then open the plugin's **Translate** settings screen in the app and configure:
   Enabling this can send the text, translation instructions and context to
   another service and may incur charges.
   On billing/quota errors, HTTP 408/429/5xx or connection failures, the plugin
-  tries the next service until one succeeds. An attempt reserves time for the
-  remaining endpoints. Cancellation, authentication failures and partial output
-  do not trigger a switch. If the list is exhausted, retry manually or after reconnecting.
-  This covers prompt and display translation and context compaction for known
-  Claude sessions. Notifications still use the primary endpoint.
+  tries the next service in order. The primary gets its normal timeout. When
+  backups are configured, the total budget is twice that timeout for a completion
+  or the first visible text, including any hidden attempt. The display-only
+  unary RPC stops at 25 seconds even if that leaves no time for a backup.
+  An active stream uses an idle timeout. Cancellation and primary authentication
+  failures stop the chain. A partial stream is never spliced or cached. A waiting
+  prompt may request a complete replacement once within its remaining time.
+  Reordering backups preserves existing translations. The policy covers prompts,
+  display, notifications and context compaction for confirmed Claude sessions.
 - **API Fast** (`endpointFastMode`) is off by default. Enable it for OpenAI or
   compatible endpoints that support `service_tier: "fast"`. The plugin sends
   that field on Responses and Chat Completions requests when enabled.
