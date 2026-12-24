@@ -40,6 +40,7 @@ export interface LlmEndpointConfig {
 
 /** Per-request options shared by `complete` and `stream`. */
 export interface LlmRequestOptions {
+  translationSource?: import("./google-nmt").TranslationSource;
   /** Absolute request deadline, in milliseconds since the epoch. */
   deadline?: number;
   /** Deltas are buffered internally, never published to the caller. */
@@ -74,9 +75,15 @@ export function isTranslationCanceled(error: unknown): boolean {
 
 export class EndpointUnavailable extends Error {
   readonly name = "EndpointUnavailable";
-  constructor(message: string, readonly reason: string) {
+  constructor(message: string, readonly reason: string, readonly kind: "transport" | "quota" | "service") {
     super(message);
   }
+}
+
+/** A joined prompt can recover a lost connection, never a provider refusal. */
+export function isTransportFailure(error: unknown): error is EndpointUnavailable & { kind: "transport" } {
+  return error instanceof Error && error.name === "EndpointUnavailable" &&
+    "kind" in error && error.kind === "transport";
 }
 
 export class StreamRefusedError extends Error {
@@ -97,7 +104,7 @@ function fields(value: unknown): JsonFields {
 }
 
 /** Gemini proxies sometimes wrap their Google RPC error in a one-element array. */
-function failureReason(value: unknown): string | undefined {
+function failureKind(value: unknown): "quota" | "service" | undefined {
   const payload = fields(Array.isArray(value) ? value[0] : value);
   const error = fields(fields(payload.response).error ?? payload.error ?? payload);
   for (const code of [error.code, error.status, error.type]) {
@@ -109,7 +116,7 @@ function failureReason(value: unknown): string | undefined {
       case "rate_limit_exceeded":
       case 402:
       case 429:
-        return "quota exceeded";
+        return "quota";
       case "UNAVAILABLE":
       case "DEADLINE_EXCEEDED":
       case "server_error":
@@ -118,26 +125,31 @@ function failureReason(value: unknown): string | undefined {
       case 502:
       case 503:
       case 504:
-        return "service unavailable";
+        return "service";
     }
   }
   return undefined;
 }
 
-function httpError(status: number, body: string, stream = false): Error {
+function providerFailure(kind: "quota" | "service", message?: string): EndpointUnavailable {
+  const reason = kind === "quota" ? "quota exceeded" : "service unavailable";
+  return new EndpointUnavailable(message ?? "Translation endpoint reported " + reason, reason, kind);
+}
+
+export function httpError(status: number, body: string, stream = false): Error {
   // Do not echo response bodies. A gateway can quote the Authorization header or user text.
   const message = `Translation endpoint returned HTTP ${status}`;
   if (status === 402 || status === 408 || status === 429 || status >= 500) {
-    return new EndpointUnavailable(message, `HTTP ${status}`);
+    return new EndpointUnavailable(message, `HTTP ${status}`, status === 402 || status === 429 ? "quota" : "service");
   }
   if (status === 400 || status === 403 || status === 422) {
-    let reason;
+    let kind;
     try {
-      reason = failureReason(JSON.parse(body));
+      kind = failureKind(JSON.parse(body));
     } catch {
       // Plain-text refusals can still identify an unsupported stream flag.
     }
-    if (reason) return new EndpointUnavailable(message, reason);
+    if (kind) return providerFailure(kind, message);
     if (stream && status !== 403 && /\bstream(?:ing)?\b/i.test(body)
       && /unsupported|not (?:supported|allowed|permitted)|does not support|unknown (?:field|parameter)|must be false|disabled/i.test(body)) {
       return new StreamRefusedError(`Translation endpoint refused the stream (HTTP ${status})`);
@@ -151,13 +163,13 @@ function validatePayload(value: unknown, event?: string): void {
   const payload = fields(Array.isArray(value) ? value[0] : value);
   const response = fields(payload.response ?? payload);
   const finish = Array.isArray(payload.choices) ? payload.choices[0]?.finish_reason : undefined;
-  const failed = event === "error" || event === "response.failed" || event === "response.incomplete"
-    || event === "response.cancelled" || response.error || payload.error || response.incomplete_details
+  const failed = event === "error" || event === "response.error" || event === "response.failed" || event === "response.incomplete"
+    || event === "response.cancelled" || event === "response.canceled" || response.error || payload.error || response.incomplete_details
     || response.status === "failed" || response.status === "incomplete" || response.status === "cancelled"
-    || (finish != null && finish !== "stop");
+    || (finish != null && finish !== "" && finish !== "stop");
   if (!failed) return;
-  const reason = failureReason(value);
-  if (reason) throw new EndpointUnavailable("Translation endpoint reported " + reason, reason);
+  const kind = failureKind(value);
+  if (kind) throw providerFailure(kind);
   throw new InvalidCompletionError("endpoint reported an unsuccessful completion");
 }
 
@@ -214,7 +226,7 @@ export function createLlmClient(
     const signal = request?.signal;
     if (signal?.aborted) throw new LlmRequestCanceledError();
     const remaining = (request?.deadline ?? Infinity) - Date.now();
-    if (remaining <= 0) throw new EndpointUnavailable("Translation deadline reached", "timeout");
+    if (remaining <= 0) throw new EndpointUnavailable("Translation deadline reached", "timeout", "transport");
     const path = config.protocol === "responses" ? "/responses" : "/chat/completions";
     const url = `${config.baseUrl.replace(/\/+$/, "")}${path}`;
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -265,7 +277,7 @@ export function createLlmClient(
       }
       throw new EndpointUnavailable(
         `Translation endpoint request failed: ${describeNetworkError(error)}`,
-        controller.signal.aborted ? "timeout" : "network",
+        controller.signal.aborted ? "timeout" : "network", "transport",
       );
     }
   }
@@ -290,7 +302,7 @@ export function createLlmClient(
         if (error instanceof Error && error.message.startsWith("Translation endpoint response exceeded")) throw error;
         throw new EndpointUnavailable(
           `Translation endpoint request failed: ${describeNetworkError(error)}`,
-          "response interrupted",
+          "response interrupted", "transport",
         );
       } finally {
         release();
@@ -313,7 +325,7 @@ export function createLlmClient(
           throw httpError(response.status, body, true);
         }
         if (response.body === null) {
-          throw new EndpointUnavailable("Translation endpoint returned an empty stream", "empty stream");
+          throw new EndpointUnavailable("Translation endpoint returned an empty stream", "empty stream", "transport");
         }
         // Some gateways silently ignore `stream: true` and answer with a
         // plain JSON completion: accept it as the endpoint's own choice of
@@ -323,7 +335,7 @@ export function createLlmClient(
           const doneBody = step.start("http.body", "non-sse");
           const body = await readBoundedResponseText(response).catch((error) => {
             if (error instanceof Error && error.message.startsWith("Translation endpoint response exceeded")) throw error;
-            throw new EndpointUnavailable("Translation endpoint response interrupted", "response interrupted");
+            throw new EndpointUnavailable("Translation endpoint response interrupted", "response interrupted", "transport");
           }).finally(doneBody);
           createSizeWatch({ label: "llm.resp" }).report(body.length, "non-sse");
           const content = parseCompletion(config.protocol, body);
@@ -351,7 +363,7 @@ export function createLlmClient(
           if (error instanceof Error && error.name === "AbortError") {
             throw new EndpointUnavailable(
               `Translation endpoint stream stalled for ${config.timeoutMs}ms`,
-              "stream timeout",
+              "stream timeout", "transport",
             );
           }
           throw error;
@@ -579,7 +591,7 @@ async function readSseDeltas(
       const doneRead = step.start("sse.read");
       const { done, value } = await reader.read().catch((error) => {
         if (error instanceof Error && error.name === "AbortError") throw error;
-        throw new EndpointUnavailable("Translation stream interrupted", "connection lost");
+        throw new EndpointUnavailable("Translation stream interrupted", "connection lost", "transport");
       }).finally(doneRead);
       if (value !== undefined) {
         receivedBytes += value.byteLength;
@@ -649,9 +661,11 @@ async function readSseDeltas(
       }
     }
     if (!accumulated.trim()) {
-      throw new EndpointUnavailable("Translation endpoint streamed no message text", "empty stream");
+      throw new EndpointUnavailable("Translation endpoint streamed no message text", "empty stream", "transport");
     }
-    if (!completed && !allowLegacyEof) throw new EndpointUnavailable("Translation stream ended before completion", "connection lost");
+    if (!completed && !allowLegacyEof) {
+      throw new EndpointUnavailable("Translation stream ended before completion", "connection lost", "transport");
+    }
     return accumulated;
   } finally {
     doneLoop();
@@ -668,7 +682,7 @@ function yieldToEventLoop(): Promise<void> {
 }
 
 /** Reads a unary/error body with the same wire ceiling and scheduling rule. */
-async function readBoundedResponseText(response: Response): Promise<string> {
+export async function readBoundedResponseText(response: Response): Promise<string> {
   if (response.body === null) return "";
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -738,8 +752,14 @@ function consumeSseEvents(
       payload = hasData ? `${payload}\n${value}` : value;
       hasData = true;
     }
-    if (!hasData) continue;
+    // Some compatible servers send textual heartbeat frames. Ignore only
+    // known tokens, without refreshing the idle timer or hiding error events.
+    if (!hasData || !payload.trim() || /^(?:ping|keep[- ]?alive)$/i.test(payload.trim())) {
+      if (eventName) validatePayload({}, eventName);
+      continue;
+    }
     if (payload === "[DONE]") {
+      if (eventName) validatePayload({}, eventName);
       readDelta(payload, eventName);
       continue;
     }

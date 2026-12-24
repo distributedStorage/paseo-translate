@@ -1225,7 +1225,7 @@ async function buildReplayRestore(
 ): Promise<ReplayUserTextRestore> {
   const lookupExact = (fragment: string): string | undefined => {
     try {
-      return context.translator.restoreOriginalFragment(fragment);
+      return context.translator.restoreOriginalFragment(fragment, contextKey);
     } catch {
       return undefined;
     }

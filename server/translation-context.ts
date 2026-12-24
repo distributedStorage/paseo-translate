@@ -196,9 +196,11 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
   async function compact(scopeKey: string, state: ScopeState, values: TranslateSettingsValues) {
     state.compacting = true;
     try {
+      // NMT translates source text only. Never send it compaction instructions.
+      const backups = state.claudeScope ? values.fallbackEndpoints?.filter(e => e.protocol !== "google-nmt") : undefined;
       const client = createTranslationClient(
         {
-          allowLegacyEof: !state.claudeScope,
+          allowLegacyEof: !backups?.length,
           baseUrl: values.endpointBaseUrl,
           apiKey: values.endpointApiKey,
           model: values.endpointModel,
@@ -210,7 +212,7 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
             ? { promptCacheKey: deps.promptCacheKeys.resolve(scopeKey).key }
             : {}),
         },
-        state.claudeScope ? values.fallbackEndpoints : undefined,
+        backups,
         { fetchFn: deps.fetchFn },
       );
       // Revision captured before the endpoint await: a record() landing

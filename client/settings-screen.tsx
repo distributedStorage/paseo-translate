@@ -13,6 +13,8 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import {
   BUILT_IN_TRANSLATION_PROMPT_TEMPLATE,
+  GOOGLE_NMT_URL,
+  isNmtPair,
   MAX_FALLBACK_ENDPOINTS,
   resolveTranslationSystemPrompt,
   translateProvidersRpc,
@@ -34,11 +36,12 @@ interface Draft {
   revision: string;
   endpointBaseUrl: string;
   endpointApiKey: string;
+  endpointKeyVersion: number;
   endpointModel: string;
   endpointProtocol: TranslateSettingsValues["endpointProtocol"];
   endpointFastMode: boolean;
   // SettingsInput is uncontrolled. Keep its key with the endpoint when rows move.
-  fallbackEndpoints: (FallbackEndpoint & { rowId: number })[];
+  fallbackEndpoints: (FallbackEndpoint & { rowId: number; keyVersion: number })[];
   reasoningEffort: TranslateSettingsValues["translationReasoningEffort"];
   systemPrompt: string;
   domainContext: string;
@@ -69,10 +72,11 @@ function draftFrom(settings: ReadySettings): Draft {
     revision: settings.revision,
     endpointBaseUrl: values.endpointBaseUrl,
     endpointApiKey: values.endpointApiKey,
+    endpointKeyVersion: 0,
     endpointModel: values.endpointModel,
     endpointProtocol: values.endpointProtocol,
     endpointFastMode: values.endpointFastMode ?? false,
-    fallbackEndpoints: (values.fallbackEndpoints ?? []).map((endpoint, rowId) => ({ ...endpoint, rowId })),
+    fallbackEndpoints: (values.fallbackEndpoints ?? []).map((endpoint, rowId) => ({ ...endpoint, rowId, keyVersion: 0 })),
     reasoningEffort: values.translationReasoningEffort,
     systemPrompt: values.translationSystemPrompt,
     domainContext: values.translationDomainContext,
@@ -177,17 +181,32 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
         ...fallbackEndpoints,
         {
           rowId: Math.max(-1, ...fallbackEndpoints.map((entry) => entry.rowId)) + 1,
-          baseUrl: "", apiKey: "", model: "", protocol: "chat-completions",
+          keyVersion: 0, baseUrl: "", apiKey: "", model: "", protocol: "chat-completions",
         },
       ],
     }));
   }
 
-  function editFallback(rowId: number, changes: Partial<FallbackEndpoint>) {
+  function editFallback(row: Draft["fallbackEndpoints"][number], changes: Partial<FallbackEndpoint>) {
     patch(({ fallbackEndpoints }) => ({
-      fallbackEndpoints: fallbackEndpoints.map((entry) =>
-        entry.rowId === rowId ? { ...entry, ...changes } : entry,
-      ),
+      fallbackEndpoints: fallbackEndpoints.map((entry) => {
+        if (entry.rowId !== row.rowId) return entry;
+        // Ignore delayed input events after switching services or replacing the key field.
+        const wasNmt = entry.protocol === "google-nmt";
+        if (wasNmt !== (row.protocol === "google-nmt")) return entry;
+        if (changes.apiKey !== undefined && row.keyVersion !== entry.keyVersion) return entry;
+        const next = { ...entry, ...changes };
+        const isNmt = next.protocol === "google-nmt";
+        if (wasNmt !== isNmt) {
+          next.baseUrl = isNmt ? GOOGLE_NMT_URL : "";
+          next.model = isNmt ? "nmt" : "";
+        }
+        if (wasNmt !== isNmt || next.baseUrl !== entry.baseUrl) {
+          next.apiKey = "";
+          next.keyVersion++;
+        }
+        return next;
+      }),
     }));
   }
 
@@ -229,10 +248,15 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
   );
 
   const changeBaseUrl = useCallback(
-    (endpointBaseUrl: string) => patch({ endpointBaseUrl }),
+    (endpointBaseUrl: string) => patch((current) => current.endpointBaseUrl === endpointBaseUrl
+      ? {} : { endpointBaseUrl, endpointApiKey: "", endpointKeyVersion: current.endpointKeyVersion + 1 }),
     [patch],
   );
-  const changeApiKey = useCallback((endpointApiKey: string) => patch({ endpointApiKey }), [patch]);
+  const changeApiKey = useCallback(
+    (endpointApiKey: string) => patch((current) =>
+      current.endpointKeyVersion === active?.endpointKeyVersion ? { endpointApiKey } : {}),
+    [active?.endpointKeyVersion, patch],
+  );
   const changeModel = useCallback((endpointModel: string) => patch({ endpointModel }), [patch]);
   const changeEndpointProtocol = useCallback(
     (endpointProtocol: Draft["endpointProtocol"]) => patch({ endpointProtocol }),
@@ -375,7 +399,12 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
       .trim()
       .split(/\s+/)
       .filter((part) => part.length > 0);
-    const fallbackEndpoints = active.fallbackEndpoints.map(({ rowId, ...endpoint }) => endpoint);
+    const fallbackEndpoints = active.fallbackEndpoints.map(({ rowId, keyVersion, ...endpoint }) => endpoint);
+    if (fallbackEndpoints.some((entry) => entry.protocol === "google-nmt" &&
+      (!entry.apiKey.trim() || !isNmtPair(active.userLanguage, active.agentLanguage)))) {
+      setDraftError(t("invalidNmt"));
+      return;
+    }
     if (!translateSettings.schema.shape.fallbackEndpoints.safeParse(fallbackEndpoints).success) {
       setDraftError(t("invalidFallback"));
       return;
@@ -461,13 +490,16 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
     );
   }
 
-  // Uncontrolled SettingsInputs re-read initialValue only on mount. The key
-  // changes exclusively when a discard or save resets the displayed values,
-  // so typing never remounts the focused input.
+  // SettingsInput only reads initialValue on mount. Reset the whole form after
+  // saving/discarding, and just the key field when its destination changes.
   const formKey = String(formResetCount);
   const protocolOptions = [
     { label: t("protocolResponses"), value: "responses" as const },
     { label: t("protocolChatCompletions"), value: "chat-completions" as const },
+  ];
+  const fallbackProtocols = [
+    ...protocolOptions,
+    { label: "Google Cloud Translation (NMT)", value: "google-nmt" as const },
   ];
   const fallbackAction = (label: string, onPress: () => void) => (
     <Pressable accessibilityRole="button" disabled={settings.saving} onPress={onPress}>
@@ -517,7 +549,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
       </SettingsSection>
 
       <SettingsSection title={t("sectionEndpoint")}>
-        <SettingsCard key={`endpoint-${formKey}`}>
+        <SettingsCard key={`endpoint-${formKey}-${active.revision}`}>
           <SettingsInput
             label={t("endpointUrl")}
             hint={t("endpointUrlHint")}
@@ -526,6 +558,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
             disabled={settings.saving}
           />
           <SettingsInput
+            key={active.endpointKeyVersion}
             label={t("apiKey")}
             hint={t("apiKeyHint")}
             initialValue={active.endpointApiKey}
@@ -583,42 +616,48 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
         title={t("claudeFallbacks")}
         info={<Text style={mutedStyle}>{t("claudeFallbacksHint")}</Text>}
       >
-        {active.fallbackEndpoints.map(({ rowId, baseUrl, apiKey, model, protocol }, index) => (
-          <SettingsCard key={`fallback-${formKey}-${active.revision}-${rowId}`}>
+        {active.fallbackEndpoints.map((row, index) => (
+          <SettingsCard key={`fallback-${formKey}-${active.revision}-${row.rowId}`}>
             <SettingsRow label={t("fallbackNumber", { n: index + 1 })}>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
-                {index > 0 && fallbackAction(t("moveUp"), () => moveFallback(rowId, -1))}
+                {index > 0 && fallbackAction(t("moveUp"), () => moveFallback(row.rowId, -1))}
                 {index + 1 < active.fallbackEndpoints.length &&
-                  fallbackAction(t("moveDown"), () => moveFallback(rowId, 1))}
-                {fallbackAction(t("removeFallback"), () => removeFallback(rowId))}
+                  fallbackAction(t("moveDown"), () => moveFallback(row.rowId, 1))}
+                {fallbackAction(t("removeFallback"), () => removeFallback(row.rowId))}
               </View>
             </SettingsRow>
-            <SettingsInput
-              label={t("endpointUrl")}
-              initialValue={baseUrl}
-              onChangeText={(baseUrl) => editFallback(rowId, { baseUrl })}
+            <SettingsSelect
+              label={t("endpointProtocol")}
+              value={row.protocol}
+              options={fallbackProtocols}
+              hint={row.protocol === "google-nmt" ? t("nmtHint") : undefined}
               disabled={settings.saving}
+              onValueChange={(protocol) => editFallback(row, { protocol })}
             />
+            {row.protocol !== "google-nmt" && (
+              <SettingsInput
+                label={t("endpointUrl")}
+                initialValue={row.baseUrl}
+                onChangeText={(baseUrl) => editFallback(row, { baseUrl })}
+                disabled={settings.saving}
+              />
+            )}
             <SettingsInput
+              key={row.keyVersion}
               label={t("apiKey")}
-              initialValue={apiKey}
-              onChangeText={(apiKey) => editFallback(rowId, { apiKey })}
+              initialValue={row.apiKey}
+              onChangeText={(apiKey) => editFallback(row, { apiKey })}
               disabled={settings.saving}
               secureTextEntry
             />
-            <SettingsInput
-              label={t("model")}
-              initialValue={model}
-              onChangeText={(model) => editFallback(rowId, { model })}
-              disabled={settings.saving}
-            />
-            <SettingsSelect
-              label={t("endpointProtocol")}
-              value={protocol}
-              options={protocolOptions}
-              disabled={settings.saving}
-              onValueChange={(protocol) => editFallback(rowId, { protocol })}
-            />
+            {row.protocol !== "google-nmt" && (
+              <SettingsInput
+                label={t("model")}
+                initialValue={row.model}
+                onChangeText={(model) => editFallback(row, { model })}
+                disabled={settings.saving}
+              />
+            )}
           </SettingsCard>
         ))}
         {active.fallbackEndpoints.length < MAX_FALLBACK_ENDPOINTS && (

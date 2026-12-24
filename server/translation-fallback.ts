@@ -1,18 +1,27 @@
 import { TRANSLATION_ROUTE_FAILED } from "../shared/translation-retry";
 import {
-  createLlmClient, isTranslationCanceled, LlmRequestCanceledError, EndpointUnavailable, StreamRefusedError,
+  createLlmClient, isTransportFailure, isTranslationCanceled, LlmRequestCanceledError, EndpointUnavailable, StreamRefusedError,
   type ChatMessage, type LlmClient, type LlmEndpointConfig, type LlmRequestOptions,
 } from "./llm-client";
 
-type Backup = Pick<LlmEndpointConfig, "baseUrl" | "apiKey" | "model" | "protocol">;
+import { translateNmt, type TranslationSource } from "./google-nmt";
+import { wrapTranslationBatch } from "./translate-batch";
+import type { TranslateSettingsValues } from "../shared/translate";
+
+type Backup = NonNullable<TranslateSettingsValues["fallbackEndpoints"]>[number];
 
 /** One pass over the configured endpoints. Never replay partial output or inherit credentials. */
 export function createTranslationClient(
   primary: LlmEndpointConfig,
   backups: readonly Backup[] | undefined,
-  options: { fetchFn?: typeof fetch },
+  options: { fetchFn?: typeof fetch; source?: TranslationSource; onSuccess?: (backup?: Backup) => void },
 ): LlmClient {
   if (!backups?.length) return createLlmClient(primary, options);
+  function exhausted(reason: string): Error {
+    const error = new Error(TRANSLATION_ROUTE_FAILED + " (" + reason + ")");
+    error.name = "TranslationRouteExhausted";
+    return error;
+  }
   const endpoints = [primary, ...backups];
   async function run(
     messages: readonly ChatMessage[],
@@ -27,25 +36,37 @@ export function createTranslationClient(
       if (deadline <= Date.now()) break;
       const timeoutMs = index === 0 ? primary.timeoutMs
         : Math.max(1, Math.min(primary.timeoutMs, Math.floor((deadline - Date.now()) / (endpoints.length - index))));
-      const client = createLlmClient({ ...endpoint, timeoutMs }, options);
-      const attempt = { ...request, deadline };
+      const attempt = { ...request, deadline: Math.min(deadline, Date.now() + timeoutMs) };
+      const success = (text: string) => {
+        options.onSuccess?.(index === 0 ? undefined : endpoint);
+        return text;
+      };
       try {
-        if (!onDelta) return await client.complete(messages, attempt);
+        if (endpoint.protocol === "google-nmt") {
+          const source = request?.translationSource ?? options.source;
+          if (!source) continue;
+          const rows = await translateNmt(source, endpoint.apiKey, attempt.deadline, request?.signal, options.fetchFn);
+          const result = source.nonce ? wrapTranslationBatch(rows, source.nonce) : rows[0];
+          if (!request?.buffered) onDelta?.(result);
+          return success(result);
+        }
+        const client = createLlmClient({ ...endpoint, protocol: endpoint.protocol, timeoutMs, allowLegacyEof: false }, options);
+        if (!onDelta) return success(await client.complete(messages, attempt));
         try {
-          return await client.stream(messages, (delta) => {
+          return success(await client.stream(messages, (delta) => {
             if (delta && !request?.buffered) emitted = true;
             onDelta(delta);
-          }, attempt);
+          }, attempt));
         } catch (error) {
           if (!(error instanceof StreamRefusedError) || emitted) throw error;
           // Retry just this endpoint without streaming, never the whole list.
-          return await client.complete(messages, attempt);
+          return success(await client.complete(messages, attempt));
         }
       } catch (error) {
         if (request?.signal?.aborted || isTranslationCanceled(error)) throw new LlmRequestCanceledError();
         if (emitted) {
           const failure = new Error(TRANSLATION_ROUTE_FAILED + " (stream interrupted)");
-          if (error instanceof EndpointUnavailable) failure.name = "TranslationStreamInterrupted";
+          if (isTransportFailure(error)) failure.name = "TranslationStreamInterrupted";
           throw failure;
         }
         // Misconfigured backups do not block the next configured service.
@@ -54,11 +75,11 @@ export function createTranslationClient(
             /^Translation endpoint returned HTTP (401|404)$/.test(error.message)) continue;
         if (!(error instanceof EndpointUnavailable)) throw error;
         if (index === endpoints.length - 1) {
-          throw new Error(TRANSLATION_ROUTE_FAILED + " (" + error.reason + ")");
+          throw exhausted(error.reason);
         }
       }
     }
-    throw new Error(TRANSLATION_ROUTE_FAILED + " (timeout)");
+    throw exhausted("timeout");
   }
   return {
     complete: (messages, request) => run(messages, request),

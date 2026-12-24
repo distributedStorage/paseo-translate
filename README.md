@@ -189,7 +189,13 @@ Then open the plugin's **Translate** settings screen in the app and configure:
   lowest common denominator). Switch if your gateway has no Responses route
 - **Fallback endpoints** (Translate Claude Code only) — add up to four trusted
   services in priority order. Leave the list empty to use the primary alone.
-  Each entry needs its own base URL, model, protocol and credentials. For example,
+  For English and Simplified Chinese, choose **Google Cloud Translation (NMT)**
+  and supply a Cloud Translation Basic API key. This sends plain text to Google's
+  fixed v2 endpoint, without the conversation, glossary or translation prompt.
+  It preserves line breaks and protects common Markdown and code spans. It is
+  not a full Markdown parser. A missing or duplicated placeholder fails the
+  translation. NMT does not summarize context or add turns to translation history.
+  Other backups need their own base URL, model, protocol and credentials. For example,
   choose Chat Completions for Gemini's OpenAI-compatible base URL
   `https://generativelanguage.googleapis.com/v1beta/openai`. Use HTTPS except on
   loopback. Keys are stored in the host's plugin settings like the primary key.
@@ -203,7 +209,8 @@ Then open the plugin's **Translate** settings screen in the app and configure:
   An active stream uses an idle timeout. Cancellation and primary authentication
   failures stop the chain. A partial stream is never spliced or cached. A waiting
   prompt may request a complete replacement once within its remaining time.
-  Reordering backups preserves existing translations. The policy covers prompts,
+  Reordering backups preserves cached translations. Removing a backup stops
+  reuse of its endpoint-specific translations. The policy covers prompts,
   display, notifications and context compaction for confirmed Claude sessions.
 - **API Fast** (`endpointFastMode`) is off by default. Enable it for OpenAI or
   compatible endpoints that support `service_tier: "fast"`. The plugin sends

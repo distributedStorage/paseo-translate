@@ -1,4 +1,4 @@
-import { LlmRequestCanceledError } from "./llm-client";
+import { isTransportFailure, LlmRequestCanceledError } from "./llm-client";
 import { createStepTracer } from "./memory-probe";
 
 const step = createStepTracer();
@@ -25,7 +25,11 @@ const step = createStepTracer();
  */
 export interface InflightWaitOptions {
   /** A live prompt can rescue a display request that failed first. */
-  recover?: (partial: boolean) => Promise<string> | undefined;
+  recover?: (failure: {
+    partial: boolean;
+    transport: boolean;
+    sharedSignal: AbortSignal;
+  }) => Promise<string> | undefined;
   /** Only display producers accept a recovery from a later caller. */
   display?: boolean;
   /** Full accumulated text so far: replayed on join, then on every update. */
@@ -169,10 +173,11 @@ export function createTranslationInflightRegistry(): TranslationInflightRegistry
         }))().catch((error) => {
         // Only a live submitting prompt can recover an unavailable display
         // request. Names also work across the bundled and host module copies.
-        if (controller.signal.aborted || !(error instanceof Error) ||
-            (error.name !== "EndpointUnavailable" && error.name !== "TranslationStreamInterrupted")) throw error;
+        if (controller.signal.aborted || !(error instanceof Error)) throw error;
+        const transport = isTransportFailure(error) || error.name === "TranslationStreamInterrupted";
+        if (!transport && error.name !== "EndpointUnavailable" && error.name !== "TranslationRouteExhausted") throw error;
         for (const recover of entry.recoveries ?? []) {
-          const result = recover(entry.partial.length > 0);
+          const result = recover({ partial: entry.partial.length > 0, transport, sharedSignal: controller.signal });
           // No new deltas. The final unary result replaces the display text.
           if (result) return result;
         }

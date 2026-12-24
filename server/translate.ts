@@ -187,7 +187,7 @@ export interface Translator {
    * undefined on a miss; the caller keeps the translated text or falls back
    * to a cached back-translation.
    */
-  restoreOriginalFragment(translatedFragment: string): string | undefined;
+  restoreOriginalFragment(translatedFragment: string, contextKey?: string): string | undefined;
 }
 
 /**
@@ -222,11 +222,12 @@ function rememberOriginalFragment(
   cache: TranslationCacheStore,
   translated: string,
   original: string,
+  prefix = "",
 ): void {
   if (original.trim().length === 0) return;
   const key = originalFragmentKey(translated);
   if (key === null) return;
-  cache.set(key, original);
+  cache.set(prefix + key, original);
 }
 
 const CJK_SOURCE_LANGUAGE_RE = /^(?:zh|ja|ko)\b|chinese|japanese|korean|中文|汉语|漢語|日本語|한국어/i;
@@ -342,6 +343,17 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     return { ...values, fallbackEndpoints: undefined };
   }
 
+  const claudePrefix = (id?: string) => deps.allowFallback?.(id) ? "claude:" : "";
+  function lookupTranslation(key: string, values: TranslateSettingsValues) {
+    const primary = cache.get(key);
+    if (primary !== undefined) return primary;
+    for (const endpoint of values.fallbackEndpoints ?? []) {
+      const backup = cache.get(backupPrefix(endpoint) + key);
+      if (backup !== undefined) return backup;
+    }
+    return undefined;
+  }
+
   const backendCache = new Map<string, Promise<TranslationBackend>>();
 
   async function backendFor(scopeKey: string | undefined): Promise<TranslationBackend | undefined> {
@@ -357,6 +369,9 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   type PreparedMiss = {
     key: string;
     inflightKey: string;
+    source: { prefix: string; nmt: boolean };
+    originalPrefix: string;
+    readCache: () => string | undefined;
     totalTimeoutMs: number;
     client: LlmClient;
     prefixMessages: ChatMessage[];
@@ -464,7 +479,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       : undefined;
     doneSnapshot();
     const doneCache = step.start("cache.get");
-    const cached = cache.get(key);
+    const cached = lookupTranslation(key, values);
     doneCache();
     // get() refreshes recency inside the store; a hit skips the endpoint.
     if (cached !== undefined) {
@@ -475,9 +490,10 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     }
     const promptCacheKey = scopeKey === undefined ? undefined : resolveSessionPromptCacheKey(scopeKey);
     if (scopeKey !== undefined) await backendFor(scopeKey);
+    const source = { prefix: "", nmt: false };
     const client = createTranslationClient(
       {
-        allowLegacyEof: !deps.allowFallback?.(contextKey),
+        allowLegacyEof: !values.fallbackEndpoints?.length,
         baseUrl: values.endpointBaseUrl,
         apiKey: values.endpointApiKey,
         model: values.endpointModel,
@@ -494,7 +510,14 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           : {}),
       },
       values.fallbackEndpoints,
-      { fetchFn: deps.fetchFn },
+      {
+        fetchFn: deps.fetchFn,
+        source: { texts: [text], pair },
+        onSuccess: (backup) => {
+          source.prefix = backup ? backupPrefix(backup) : "";
+          source.nmt = backup?.protocol === "google-nmt";
+        },
+      },
     );
     const systemContent =
       snapshot !== undefined && snapshot.memory.length > 0
@@ -515,6 +538,9 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     const route = routeDigest(values);
     return {
       key,
+      source,
+      originalPrefix: claudePrefix(contextKey),
+      readCache: () => lookupTranslation(key, values),
       inflightKey: route ? key + ":" + route : key,
       totalTimeoutMs: values.translationTimeoutMs * (route ? 2 : 1),
       client,
@@ -556,19 +582,15 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   }
 
   function commitTranslation(
-    prepared: {
-      key: string;
-      userContent: string;
-      recordContext?: { scopeKey: string };
-    },
+    prepared: PreparedMiss,
     source: string,
     translated: string,
     direction: TranslateDirection,
   ): void {
     const done = step.start("commit", `chars=${translated.length}`);
-    cache.set(prepared.key, translated);
-    if (direction === "user-to-agent") rememberOriginalFragment(cache, translated, source);
-    if (prepared.recordContext !== undefined) {
+    cache.set(prepared.source.prefix + prepared.key, translated);
+    if (direction === "user-to-agent") rememberOriginalFragment(cache, translated, source, prepared.originalPrefix);
+    if (prepared.recordContext !== undefined && !prepared.source.nmt) {
       deps.context?.record(
         prepared.recordContext.scopeKey,
         direction,
@@ -707,7 +729,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   ): Promise<string> {
     const joined = inflight.join(prepared.inflightKey, options);
     if (joined !== undefined) return joined;
-    const committed = cache.get(prepared.key);
+    const committed = prepared.readCache();
     if (committed !== undefined) return Promise.resolve(committed);
     return inflight.start(prepared.inflightKey, produce, options);
   }
@@ -793,7 +815,9 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       first,
       "display",
       (sessionSignal) => upstream.run(
-        () => completeStreamFirst(first.client, messages, () => undefined, { signal: sessionSignal, buffered: true }),
+        () => completeStreamFirst(first.client, messages, undefined, {
+          signal: sessionSignal, buffered: true, translationSource: { texts: packTexts, pair, nonce },
+        }),
         { signal: sessionSignal, priority },
       ),
       signal,
@@ -804,6 +828,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       const prepared = packPrepared[offset];
       const source = packTexts[offset];
       if (prepared !== undefined && source !== undefined) {
+        Object.assign(prepared.source, first.source);
         commitTranslation(prepared, source, translated, direction);
       }
     });
@@ -847,7 +872,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     async getCachedTranslation(text, direction, options) {
       const lookup = await prepareCacheLookup(text, direction, options?.contextKey);
       if ("trivial" in lookup) return lookup.trivial;
-      return cache.get(lookup.key);
+      return lookupTranslation(lookup.key, lookup.values);
     },
     async rememberPromptDisplay(fragments, options) {
       const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
@@ -861,7 +886,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
         const parts = promptTranslationParts(original);
         if (parts === null) continue;
         const display = translated.slice(parts.prefix.length);
-        cache.set(promptDisplayKey(values, parts.body, scope), display);
+        cache.set(claudePrefix(options?.contextKey) + promptDisplayKey(values, parts.body, scope), display);
         if (scope !== undefined) {
           // Scope-free mirror. The prompt path and the display path do not
           // always agree on a session identity: the ACP proxy keys by its
@@ -872,16 +897,17 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           // time. Read only after this session's own entry misses (see
           // restorePromptDisplay), so per-session terminology still wins
           // whenever it is addressable.
-          cache.set(promptDisplayKey(values, parts.body), display);
+          cache.set(claudePrefix(options?.contextKey) + promptDisplayKey(values, parts.body), display);
         }
       }
     },
     async restorePromptDisplay(text, options) {
       const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
       const scope = promptDisplayScope(values, options?.contextKey);
-      const own = cache.get(promptDisplayKey(values, text, scope));
+      const read = (key: string) => cache.get(claudePrefix(options?.contextKey) + key) ?? cache.get(key);
+      const own = read(promptDisplayKey(values, text, scope));
       if (own !== undefined || scope === undefined) return own;
-      return cache.get(promptDisplayKey(values, text));
+      return read(promptDisplayKey(values, text));
     },
     async translate(text, direction, options) {
       const prepared = await setup(text, direction, options?.contextKey);
@@ -892,7 +918,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
         // forward entry survived) become restorable on next use. The hit
         // deliberately does NOT append to the session transcript — the pair
         // either already sits in it or belongs to another session.
-        if (direction === "user-to-agent") rememberOriginalFragment(cache, prepared.cached, text);
+        if (direction === "user-to-agent") rememberOriginalFragment(cache, prepared.cached, text, claudePrefix(options?.contextKey));
         return prepared.cached;
       }
       // The user-message display job starts as soon as the prompt row
@@ -903,18 +929,18 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       const promptBackend = direction === "user-to-agent" && prepared.recordContext ? options?.promptBackend : undefined;
       if (inflight.has(prepared.inflightKey)) {
         const deadline = Date.now() + prepared.totalTimeoutMs;
-        const canRecover = direction === "user-to-agent" && options?.priority &&
-          (promptBackend || deps.allowFallback?.(options.contextKey));
+        const canRecover = direction === "user-to-agent" && options?.priority;
         const joined = await joinBounded(
           (signal) => inflight.join(prepared.inflightKey, {
             signal,
-            // After partial display output only the waiting prompt may start a
-            // fresh unary pass. Before any output, never replay failed HTTP.
-            recover: canRecover ? (partial) => {
-              if (!partial && !promptBackend) return undefined;
+            // A connection loss allows one shared unary pass. A spent route
+            // can only be rescued by the submitting session's hidden backend.
+            recover: canRecover ? ({ partial, transport, sharedSignal }) => {
+              const hidden = partial && transport ? undefined : promptBackend;
+              if (!hidden && !transport) return undefined;
               return completeProducer(prepared, text, direction, {
-                priority: true, promptBackend: partial ? undefined : promptBackend, recoveryDeadline: deadline,
-              })({ signal });
+                priority: true, promptBackend: hidden, recoveryDeadline: deadline,
+              })({ signal: hidden ? signal : sharedSignal });
             } : undefined,
           }),
           prepared.totalTimeoutMs,
@@ -932,7 +958,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       const prepared = await setup(text, direction, options?.contextKey);
       if ("trivial" in prepared) return prepared.trivial;
       if ("cached" in prepared) {
-        if (direction === "user-to-agent") rememberOriginalFragment(cache, prepared.cached, text);
+        if (direction === "user-to-agent") rememberOriginalFragment(cache, prepared.cached, text, claudePrefix(options?.contextKey));
         return prepared.cached;
       }
       return joinOrStart(prepared, streamProducer(prepared, text, direction, options?.priority === true), {
@@ -980,11 +1006,11 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           continue;
         }
         if ("cached" in prepared) {
-          if (direction === "user-to-agent") rememberOriginalFragment(cache, prepared.cached, source);
+          if (direction === "user-to-agent") rememberOriginalFragment(cache, prepared.cached, source, claudePrefix(options?.contextKey));
           finish(index, prepared.cached);
           continue;
         }
-        const committed = cache.get(prepared.key);
+        const committed = prepared.readCache();
         if (committed !== undefined) {
           finish(index, committed);
           continue;
@@ -1086,10 +1112,10 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       }
       return results;
     },
-    restoreOriginalFragment(translatedFragment) {
+    restoreOriginalFragment(translatedFragment, contextKey) {
       const key = originalFragmentKey(translatedFragment);
       if (key === null) return undefined;
-      return cache.get(key);
+      return cache.get(claudePrefix(contextKey) + key) ?? cache.get(key);
     },
   };
 }
@@ -1268,7 +1294,7 @@ export function createTranslateStreamManager(
       for (const item of items) {
         if (item.job.abort.signal.aborted) continue;
         try {
-          item.job.text = await translatePromptDisplay(
+          const translated = await translatePromptDisplay(
             item.text,
             (fragment, onDelta) =>
               translator.translateStream(fragment, direction, onDelta, {
@@ -1276,14 +1302,18 @@ export function createTranslateStreamManager(
                 signal: item.job.abort.signal,
               }),
             (text) => {
+              if (item.job.abort.signal.aborted) return;
               item.job.text = text;
               item.job.updatedAt = Date.now();
             },
           );
+          if (item.job.abort.signal.aborted) continue;
+          item.job.text = translated;
           item.job.done = true;
           item.job.updatedAt = Date.now();
         } catch (error) {
-          if (!isTranslationCanceled(error)) fail(item, error);
+          // Shared work can be canceled while this display job is still live.
+          fail(item, error);
         }
       }
       return;
@@ -1297,7 +1327,7 @@ export function createTranslateStreamManager(
           signals: items.map((item) => item.job.abort.signal),
           onItem: (index, update) => {
             const item = items[index];
-            if (item === undefined) return;
+            if (item === undefined || item.job.abort.signal.aborted) return;
             const done = step.start("stream.job.update", `chars=${update.text.length} complete=${update.done}`);
             item.job.text = update.text;
             item.job.done = update.done;
@@ -1306,6 +1336,11 @@ export function createTranslateStreamManager(
           },
         },
       );
+      // translateMany skips canceled entries. A live job must still terminate
+      // if the shared producer, rather than the polling client, was canceled.
+      for (const item of items) {
+        if (!item.job.done) fail(item, new Error("Translation request canceled"));
+      }
     } catch (error) {
       for (const item of items) fail(item, error);
     }
@@ -1478,6 +1513,11 @@ function cacheKey(input: CacheKeyInput): string {
     ...(input.scopeKey !== undefined ? { scope: input.scopeKey } : {}),
     text: digest(input.text),
   });
+}
+
+/** No credentials or list positions in persisted keys. */
+function backupPrefix(endpoint: { baseUrl: string; model: string; protocol: string }): string {
+  return "claude:backup:" + digest(JSON.stringify([endpoint.baseUrl, endpoint.model, endpoint.protocol])) + ":";
 }
 
 function routeDigest(values: TranslateSettingsValues): string | undefined {

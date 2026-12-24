@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { completeStreamFirst, createLlmClient, EndpointUnavailable, InvalidCompletionError, isTranslationCanceled } from "./llm-client";
+import { completeStreamFirst, createLlmClient, EndpointUnavailable, InvalidCompletionError, isTransportFailure, isTranslationCanceled } from "./llm-client";
+import { createTranslationClient } from "./translation-fallback";
 import { setDiagnosticSink } from "./memory-probe";
 
 const ENDPOINT_MAX_BYTES = 8 * 1024 * 1024;
@@ -736,7 +737,7 @@ describe("stream timeout and cancellation", () => {
     );
   });
 
-  it("does not let keep-alive comments hold a stuck stream open", async () => {
+  it("does not let keep-alive comments or heartbeat data hold a stuck stream open", async () => {
     const encoder = new TextEncoder();
     const fetchFn = (async (_url: string | URL | Request, init?: RequestInit) => {
       const signal = init?.signal as AbortSignal | undefined;
@@ -752,7 +753,7 @@ describe("stream timeout and cancellation", () => {
           const aborted = () => signal?.aborted === true;
           for (let beat = 0; beat < 50 && !aborted(); beat += 1) {
             await new Promise((resolve) => setTimeout(resolve, 40));
-            if (!aborted()) controller.enqueue(encoder.encode(": keep-alive\n\n"));
+            if (!aborted()) controller.enqueue(encoder.encode(": keep-alive\n\ndata: ping\n\ndata: keepalive\n\ndata:\n\n"));
           }
         },
       });
@@ -951,4 +952,73 @@ it("does not replay a 400 merely because a gateway echoed the stream flag", asyn
     jsonResponse({ error: { message: "bad input", request: { stream: true } } }, 400)) });
   await expect(completeStreamFirst(client, [])).rejects.toThrow("HTTP 400");
   expect(calls).toHaveLength(1);
+});
+
+describe("compatible stream framing", () => {
+  const config = {
+    baseUrl: "https://primary.example/v1", apiKey: "", model: "mt",
+    protocol: "chat-completions" as const, timeoutMs: 1_000,
+  };
+  const partial = 'data: {"choices":[{"finish_reason":"","delta":{"content":"first"}}]}\n\n';
+
+  it("treats an empty finish_reason as an intermediate delta and skips heartbeat payloads", async () => {
+    const frames = [partial, "data:\n\n", "data: ping\n\n", "data: keepalive\n\n", "data: keep-alive\n\n",
+      sseData(" second"), "data: [DONE]\n\n"];
+    const client = createLlmClient(config, { fetchFn: capturingFetch([], () => sseResponse(frames)) });
+    const deltas: string[] = [];
+    expect(await client.stream([], text => deltas.push(text))).toBe("first second");
+    expect(deltas).toEqual(["first", " second"]);
+  });
+
+  it.each(["event: error", "event: response.failed\ndata:", "event: response.incomplete\ndata: ping",
+    "event: error\ndata: keepalive", "event: error\ndata: [DONE]", "data: corrupted"])(
+    "never masks an error as a heartbeat in legacy mode: %s", async frame => {
+      const client = createLlmClient({ ...config, allowLegacyEof: true }, {
+        fetchFn: capturingFetch([], () => sseResponse([partial, frame + "\n\n"])),
+      });
+      await expect(client.stream([], vi.fn())).rejects.toBeInstanceOf(InvalidCompletionError);
+    },
+  );
+
+  it("accepts clean EOF only in legacy mode, even if the final delta has an empty finish_reason", async () => {
+    const fetchFn = capturingFetch([], () => sseResponse([partial]));
+    const legacy = createLlmClient({ ...config, allowLegacyEof: true }, { fetchFn });
+    expect(await legacy.stream([], vi.fn())).toBe("first");
+    const strict = createLlmClient(config, { fetchFn });
+    await expect(strict.stream([], vi.fn())).rejects.toMatchObject({ name: "EndpointUnavailable", kind: "transport" });
+  });
+
+  it("rejects an unterminated visible stream on a configured route, even if legacy EOF was requested", async () => {
+    const calls: CapturedCall[] = [];
+    const client = createTranslationClient({ ...config, allowLegacyEof: true },
+      [{ ...config, baseUrl: "https://backup.example/v1" }],
+      { fetchFn: capturingFetch(calls, () => sseResponse([partial])) });
+    await expect(completeStreamFirst(client, [], vi.fn())).rejects.toMatchObject({ name: "TranslationStreamInterrupted" });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("keeps a partial stream followed by an explicit billing failure out of transport recovery", async () => {
+    const frames = [partial, 'data: {"error":{"code":"insufficient_quota"}}\n\n'];
+    const client = createLlmClient({ ...config, allowLegacyEof: true }, {
+      fetchFn: capturingFetch([], () => sseResponse(frames)),
+    });
+    const error = await client.stream([], vi.fn()).catch((cause: unknown) => cause);
+    expect(error).toMatchObject({ name: "EndpointUnavailable", kind: "quota" });
+    expect(isTransportFailure(error)).toBe(false);
+  });
+
+  it.each([[402, "quota"], [429, "quota"], [503, "service"]] as const)(
+    "does not treat HTTP %i as a connection loss", async (status, kind) => {
+      const client = createLlmClient(config, { fetchFn: capturingFetch([], () => jsonResponse({}, status)) });
+      const error = await client.complete([]).catch((cause: unknown) => cause);
+      expect(error).toMatchObject({ name: "EndpointUnavailable", kind });
+      expect(isTransportFailure(error)).toBe(false);
+    },
+  );
+
+  it("identifies transport failures across bundles without testing the human-readable reason", () => {
+    const remote = Object.assign(new Error("interrupted"), { name: "EndpointUnavailable", kind: "transport" });
+    expect(isTransportFailure(remote)).toBe(true);
+    expect(isTransportFailure(new Error("connection lost"))).toBe(false);
+  });
 });
