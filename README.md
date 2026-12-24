@@ -187,8 +187,11 @@ Then open the plugin's **Translate** settings screen in the app and configure:
 - **Endpoint protocol** — **Responses** (`/v1/responses`, the default; the
   current OpenAI API) or **Chat Completions** (`/v1/chat/completions`, the
   lowest common denominator). Switch if your gateway has no Responses route
-- **Fallback endpoints** (Translate Claude Code only) — add up to four trusted
-  services in priority order. Leave the list empty to use the primary alone.
+- **Claude Code translation order** — add up to four services to the original
+  endpoint. Use **Move up** or **Move down** to choose which to try first, then
+  save. For example, move Google NMT above OpenAI to use it first. The order
+  affects new requests. Cached text is reused until the producing endpoint
+  is removed. Without additional services the original endpoint runs alone.
   For English and Simplified Chinese, choose **Google Cloud Translation (NMT)**
   and supply a Cloud Translation Basic API key. This sends plain text to Google's
   fixed v2 endpoint, without the conversation, glossary or translation prompt.
@@ -202,11 +205,11 @@ Then open the plugin's **Translate** settings screen in the app and configure:
   Enabling this can send the text, translation instructions and context to
   another service and may incur charges.
   On billing/quota errors, HTTP 408/429/5xx or connection failures, the plugin
-  tries the next service in order. The primary gets its normal timeout. When
+  tries the next service in order. The first service gets its normal timeout. When
   backups are configured, the total budget is twice that timeout for a completion
   or the first visible text, including any hidden attempt. The display-only
   unary RPC stops at 25 seconds even if that leaves no time for a backup.
-  An active stream uses an idle timeout. Cancellation and primary authentication
+  An active stream uses an idle timeout. Cancellation and first-service authentication
   failures stop the chain. A partial stream is never spliced or cached. A waiting
   prompt may request a complete replacement once within its remaining time.
   Reordering backups preserves cached translations. Removing a backup stops

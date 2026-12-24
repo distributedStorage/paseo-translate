@@ -213,7 +213,11 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
             : {}),
         },
         backups,
-        { fetchFn: deps.fetchFn },
+        {
+          fetchFn: deps.fetchFn,
+          primaryPosition: values.fallbackEndpoints?.slice(0, values.primaryPosition ?? 0)
+            .filter(e => e.protocol !== "google-nmt").length,
+        },
       );
       // Revision captured before the endpoint await: a record() landing
       // mid-compaction produced a turn the distilled memory never saw, so the

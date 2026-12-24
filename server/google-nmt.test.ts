@@ -77,7 +77,9 @@ it("isolates NMT results by producing endpoint, survives reordering and skips co
   settings.fallbackEndpoints!.unshift({...backup,protocol:"chat-completions",baseUrl:"https://other.example"});
   expect(await tr.translate(input,"user-to-agent",opts)).toBe("Test it");
   expect(fetchFn).toHaveBeenCalledTimes(2);
+  expect(await tr.restorePromptDisplay(input,opts)).toBe("Test it");
   settings.fallbackEndpoints!.pop();
+  expect(await tr.restorePromptDisplay(input,opts)).toBeUndefined();
   expect(await tr.getCachedTranslation(input,"user-to-agent",opts)).toBeUndefined();
 });
 
@@ -90,4 +92,51 @@ it("sends raw batch items only and caches every item in the NMT namespace", asyn
   expect(JSON.parse(String(fetchFn.mock.calls[1]?.[1]?.body)).q).toEqual(["one","two"]);
   settings.fallbackEndpoints = [];
   for(const text of ["one","two"]) expect(await tr.getCachedTranslation(text,"agent-to-user")).toBeUndefined();
+});
+
+it("sends a new uncached prompt to the first chosen service, not the original URL", async () => {
+  const settings = translateSettings.schema.parse({userLanguage:"zh-CN",agentLanguage:"en",translationContextEnabled:false,
+    endpointBaseUrl:"https://primary.example",endpointModel:"m",fallbackEndpoints:[backup], primaryPosition:1});
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(answer(["Run the tests."]))
+    .mockResolvedValueOnce(Response.json({output:[{type:"message",content:[{type:"output_text",text:"Fix it."}]}]}));
+  const tr = createTranslator({loadConfig:async()=>settings,fetchFn,allowFallback:()=>true});
+  expect(await tr.translate("请测试","user-to-agent")).toBe("Run the tests.");
+  settings.primaryPosition = 0;
+  expect(await tr.translate("请修复","user-to-agent")).toBe("Fix it.");
+  expect(fetchFn.mock.calls.map(c=>c[0])).toEqual([GOOGLE_NMT_URL,"https://primary.example/responses"]);
+  settings.fallbackEndpoints = [];
+  expect(await tr.getCachedTranslation("请测试","user-to-agent")).toBeUndefined();
+  expect(await tr.getCachedTranslation("请修复","user-to-agent")).toBe("Fix it.");
+});
+
+it("translates nested prose outside code blocks", async () => {
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(answer(["Fix login","Keep API"]));
+  const result = await translateNmt({texts:["1. 修复登录\n    - 保留接口\n    const a = 42;"],pair:{source:"zh-CN",target:"en"}},
+    "test",Date.now()+2000,undefined,fetchFn);
+  expect(result).toEqual(["1. Fix login\n    - Keep API\n    const a = 42;"]);
+});
+
+it("keeps a valid sibling on a damaged NMT batch without replaying paid calls", async () => {
+  const settings = translateSettings.schema.parse({userLanguage:"zh-CN",agentLanguage:"en",translationContextEnabled:false,
+    endpointBaseUrl:"https://primary.example",endpointModel:"m",fallbackEndpoints:[backup]});
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("",{status:402}))
+    .mockResolvedValueOnce(answer(["一","损坏"]));
+  const tr = createTranslator({loadConfig:async()=>settings,fetchFn,allowFallback:()=>true});
+  await expect(tr.translateMany(["one","run `foo`"],"agent-to-user")).rejects.toThrow("structure");
+  expect(await tr.translate("one","agent-to-user")).toBe("一");
+  expect(await tr.getCachedTranslation("run `foo`","agent-to-user")).toBeUndefined();
+  expect(fetchFn).toHaveBeenCalledTimes(2);
+});
+
+it("sends only damaged items to the next configured service", async () => {
+  const settings = translateSettings.schema.parse({userLanguage:"zh-CN",agentLanguage:"en",translationContextEnabled:false,
+    endpointBaseUrl:"https://primary.example",endpointModel:"m",fallbackEndpoints:[backup],primaryPosition:1});
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(answer(["一","损坏"]))
+    .mockResolvedValueOnce(Response.json({output:[{type:"message",content:[{type:"output_text",text:"执行 `foo`"}]}]}));
+  const tr = createTranslator({loadConfig:async()=>settings,fetchFn,allowFallback:()=>true});
+  expect(await tr.translateMany(["one","run `foo`"],"agent-to-user")).toEqual(["一","执行 `foo`"]);
+  expect(fetchFn).toHaveBeenCalledTimes(2);
+  settings.fallbackEndpoints = [];
+  expect(await tr.getCachedTranslation("run `foo`","agent-to-user")).toBe("执行 `foo`");
+  expect(await tr.getCachedTranslation("one","agent-to-user")).toBeUndefined();
 });

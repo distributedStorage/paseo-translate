@@ -238,13 +238,13 @@ export default function contribute(server: PluginServerContext) {
   // Display RPCs are shared. Only opt in for Claude sessions identified by the host.
   const translate = createTranslateHandler(displayDeps);
   handleTraced(server, step, translateTextRpc, async (input, context) => {
-    if ((await loadConfig()).fallbackEndpoints?.length) await scope.resolve(input.sessionKey, context);
+    await scope.resolve(input.sessionKey, context);
     return translate(input);
   });
   const streamManager = createTranslateStreamManager(displayDeps);
   const start = createTranslateStreamStartHandler(streamManager);
   handleTraced(server, step, translateStreamStartRpc, async (input, context) => {
-    if ((await loadConfig()).fallbackEndpoints?.length) await scope.resolve(input.sessionKey, context);
+    await scope.resolve(input.sessionKey, context);
     return start(input);
   });
   handleTraced(server, step, translateStreamPollRpc, createTranslateStreamPollHandler(streamManager));

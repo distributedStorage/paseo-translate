@@ -1,4 +1,4 @@
-import { GOOGLE_NMT_URL, nmtLanguage, type LanguagePair } from "../shared/translate";
+import { GOOGLE_NMT_URL, nmtLanguage, type LanguagePair, type TranslateSettingsValues } from "../shared/translate";
 import {
   EndpointUnavailable, httpError, InvalidCompletionError, LlmRequestCanceledError, readBoundedResponseText,
 } from "./llm-client";
@@ -6,7 +6,11 @@ import {
 export interface TranslationSource {
   texts: readonly string[];
   pair: LanguagePair;
-  nonce?: string;
+  /** Only display batches have a positional consumer. */
+  batch?: {
+    messages(index: number): import("./llm-client").ChatMessage[];
+    accept(rows: (string | Error)[], producers: (NonNullable<TranslateSettingsValues["fallbackEndpoints"]>[number] | undefined)[]): void;
+  };
 }
 
 // Keep opaque spans local. Translate prose in complete lines so the service
@@ -29,7 +33,11 @@ function plan(texts: readonly string[]) {
         return () => line;
       }
       if (boundary) { fence = boundary; return () => line; }
-      if (!line.trim() || /^(?: {4}|\t)/.test(line)) return () => line;
+      if (!line.trim()) return () => line;
+      // Four spaces also occur in ordinary nested lists. Preserve code-like
+      // indentation, but do not silently skip prose.
+      if (/^(?: {4}|\t)/.test(line) && !/\p{Script=Han}/u.test(line) &&
+          /^\s*(?:[{}]|(?:const|let|var|def|class|function|import|return)\s|[\w.]+\s*[=(])/.test(line)) return () => line;
       const start = /^\s*(?:(?:#+|>|[-+*]|\d+[.)])\s+)*/.exec(line)![0];
       const body = line.slice(start.length).trimEnd();
       const end = line.slice(start.length + body.length);
@@ -39,7 +47,8 @@ function plan(texts: readonly string[]) {
       const index = queries.push(masked) - 1;
       return (answers: string[]) => {
         const seen = new Set<number>();
-        const answer = answers[index].trim();
+        const answer = answers[index]?.trim();
+        if (!answer) throw invalid();
         const restored = answer.replace(token, (_, raw: string) => {
           const n = Number(raw);
           if (String(n) !== raw || n >= originals.length || seen.has(n)) throw invalid();
@@ -51,7 +60,10 @@ function plan(texts: readonly string[]) {
       };
     });
   });
-  return { queries, restore: (answers: string[]) => lines.map(parts => parts.map(part => part(answers)).join("")) };
+  return { queries, restore: (answers: string[], failure?: Error) => lines.map(parts => {
+    try { return parts.map(part => part(answers)).join(""); }
+    catch { return failure ?? invalid(); }
+  }) };
 }
 
 function invalid() {
@@ -60,7 +72,7 @@ function invalid() {
 
 /** Google Basic v2 is unary. Keep every chunk private until the complete result validates. */
 export async function translateNmt(input: TranslationSource, apiKey: string, deadline: number,
-  signal: AbortSignal | undefined, fetchFn: typeof fetch = fetch): Promise<string[]> {
+  signal: AbortSignal | undefined, fetchFn: typeof fetch = fetch): Promise<(string | Error)[]> {
   const source = nmtLanguage(input.pair.source);
   const target = nmtLanguage(input.pair.target);
   if (!source || !target || source === target || !apiKey) throw new InvalidCompletionError("Invalid Google NMT settings");
@@ -80,10 +92,11 @@ export async function translateNmt(input: TranslationSource, apiKey: string, dea
     bytes += size;
   }
   const answers: string[] = [];
+  let failure: Error | undefined;
   for (const q of chunks) {
     if (signal?.aborted) throw new LlmRequestCanceledError();
     const ms = deadline - Date.now();
-    if (ms <= 0) throw new EndpointUnavailable("Google NMT timed out", "timeout", "transport");
+    if (ms <= 0) { failure = new EndpointUnavailable("Google NMT timed out", "timeout", "transport"); break; }
     const controller = new AbortController();
     const stop = () => controller.abort();
     const timer = setTimeout(stop, ms);
@@ -101,14 +114,14 @@ export async function translateNmt(input: TranslationSource, apiKey: string, dea
       if (!Array.isArray(rows) || rows.length !== q.length) throw invalid();
       for (const row of rows) {
         const text = row?.translatedText;
-        if (typeof text !== "string" || !text.trim() || /[\r\n]/.test(text)) throw invalid();
-        answers.push(text);
+        answers.push(typeof text === "string" && !/[\r\n]/.test(text) ? text : "");
       }
     } catch (error) {
       if (signal?.aborted) throw new LlmRequestCanceledError();
-      if (error instanceof EndpointUnavailable || error instanceof InvalidCompletionError ||
-        (error instanceof Error && /^Translation endpoint returned HTTP \d+$/.test(error.message))) throw error;
-      throw new EndpointUnavailable("Google NMT request failed", "network", "transport");
+      failure = error instanceof EndpointUnavailable || error instanceof InvalidCompletionError ||
+        (error instanceof Error && /^Translation endpoint returned HTTP \d+$/.test(error.message)) ? error :
+        new EndpointUnavailable("Google NMT request failed", controller.signal.aborted ? "timeout" : "network", "transport");
+      break;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", stop);
@@ -116,5 +129,10 @@ export async function translateNmt(input: TranslationSource, apiKey: string, dea
     }
   }
   if (signal?.aborted) throw new LlmRequestCanceledError();
-  return restore(answers);
+  const results = restore(answers, failure);
+  if (!input.batch) {
+    const error = results.find(item => item instanceof Error);
+    if (error) throw error;
+  }
+  return results;
 }

@@ -48505,6 +48505,7 @@ var translateSettings = (0, import_plugin.defineSettings)({
     endpointProtocol: external_exports.enum(["responses", "chat-completions"]).default("responses"),
     /** Opt in to Fast processing. Unset leaves the endpoint's default tier intact. */
     endpointFastMode: external_exports.boolean().optional(),
+    primaryPosition: external_exports.number().int().min(0).max(MAX_FALLBACK_ENDPOINTS).optional(),
     fallbackEndpoints: external_exports.array(fallbackEndpoint).max(MAX_FALLBACK_ENDPOINTS).optional(),
     /**
      * Reasoning effort sent with each translation request (OpenAI-compatible).
@@ -48766,7 +48767,8 @@ function plan(texts) {
         fence = boundary;
         return () => line;
       }
-      if (!line.trim() || /^(?: {4}|\t)/.test(line)) return () => line;
+      if (!line.trim()) return () => line;
+      if (/^(?: {4}|\t)/.test(line) && !new RegExp("\\p{Script=Han}", "u").test(line) && /^\s*(?:[{}]|(?:const|let|var|def|class|function|import|return)\s|[\w.]+\s*[=(])/.test(line)) return () => line;
       const start = /^\s*(?:(?:#+|>|[-+*]|\d+[.)])\s+)*/.exec(line)[0];
       const body = line.slice(start.length).trimEnd();
       const end = line.slice(start.length + body.length);
@@ -48776,7 +48778,8 @@ function plan(texts) {
       const index = queries.push(masked) - 1;
       return (answers) => {
         const seen = /* @__PURE__ */ new Set();
-        const answer = answers[index].trim();
+        const answer = answers[index]?.trim();
+        if (!answer) throw invalid();
         const restored = answer.replace(token, (_3, raw) => {
           const n = Number(raw);
           if (String(n) !== raw || n >= originals.length || seen.has(n)) throw invalid();
@@ -48788,7 +48791,13 @@ function plan(texts) {
       };
     });
   });
-  return { queries, restore: (answers) => lines.map((parts) => parts.map((part) => part(answers)).join("")) };
+  return { queries, restore: (answers, failure) => lines.map((parts) => {
+    try {
+      return parts.map((part) => part(answers)).join("");
+    } catch {
+      return failure ?? invalid();
+    }
+  }) };
 }
 function invalid() {
   return new InvalidCompletionError("Google NMT did not preserve the translation structure");
@@ -48813,10 +48822,14 @@ async function translateNmt(input, apiKey, deadline, signal, fetchFn = fetch) {
     bytes += size;
   }
   const answers = [];
+  let failure;
   for (const q2 of chunks) {
     if (signal?.aborted) throw new LlmRequestCanceledError();
     const ms2 = deadline - Date.now();
-    if (ms2 <= 0) throw new EndpointUnavailable("Google NMT timed out", "timeout", "transport");
+    if (ms2 <= 0) {
+      failure = new EndpointUnavailable("Google NMT timed out", "timeout", "transport");
+      break;
+    }
     const controller = new AbortController();
     const stop = () => controller.abort();
     const timer = setTimeout(stop, ms2);
@@ -48840,13 +48853,12 @@ async function translateNmt(input, apiKey, deadline, signal, fetchFn = fetch) {
       if (!Array.isArray(rows) || rows.length !== q2.length) throw invalid();
       for (const row of rows) {
         const text = row?.translatedText;
-        if (typeof text !== "string" || !text.trim() || /[\r\n]/.test(text)) throw invalid();
-        answers.push(text);
+        answers.push(typeof text === "string" && !/[\r\n]/.test(text) ? text : "");
       }
     } catch (error51) {
       if (signal?.aborted) throw new LlmRequestCanceledError();
-      if (error51 instanceof EndpointUnavailable || error51 instanceof InvalidCompletionError || error51 instanceof Error && /^Translation endpoint returned HTTP \d+$/.test(error51.message)) throw error51;
-      throw new EndpointUnavailable("Google NMT request failed", "network", "transport");
+      failure = error51 instanceof EndpointUnavailable || error51 instanceof InvalidCompletionError || error51 instanceof Error && /^Translation endpoint returned HTTP \d+$/.test(error51.message) ? error51 : new EndpointUnavailable("Google NMT request failed", controller.signal.aborted ? "timeout" : "network", "transport");
+      break;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", stop);
@@ -48854,66 +48866,12 @@ async function translateNmt(input, apiKey, deadline, signal, fetchFn = fetch) {
     }
   }
   if (signal?.aborted) throw new LlmRequestCanceledError();
-  return restore(answers);
-}
-
-// server/translate-batch.ts
-var import_node_crypto2 = require("node:crypto");
-var TRANSLATE_BATCH_MAX_ITEMS = 40;
-var TRANSLATE_BATCH_MAX_CHARS = 8e4;
-function pickBatchNonce(texts) {
-  for (let attempt = 0; attempt < 16; attempt += 1) {
-    const nonce = (0, import_node_crypto2.randomUUID)().replace(/-/g, "");
-    if (texts.every((text) => !text.includes(nonce))) return nonce;
-  }
-  throw new Error("Could not allocate a translation-batch nonce");
-}
-function wrapTranslationBatch(texts, nonce) {
-  const items = texts.map((text, index) => {
-    return `${translationItemOpen(nonce, index)}
-${text}
-${translationItemClose(nonce, index)}`;
-  });
-  return wrapTranslationInput(items.join("\n"));
-}
-function parseTranslationBatch(output, count, nonce) {
-  if (count < 1) return [];
-  const results = [];
-  let searchFrom = 0;
-  for (let index = 0; index < count; index += 1) {
-    const open3 = translationItemOpen(nonce, index);
-    const close = translationItemClose(nonce, index);
-    const start = output.indexOf(open3, searchFrom);
-    if (start < 0) return null;
-    const contentStart = start + open3.length;
-    const end = output.indexOf(close, contentStart);
-    if (end < 0) return null;
-    let item = output.slice(contentStart, end);
-    if (item.startsWith("\n")) item = item.slice(1);
-    if (item.endsWith("\n")) item = item.slice(0, -1);
-    if (item.trim().length === 0) return null;
-    results.push(item);
-    searchFrom = end + close.length;
+  const results = restore(answers, failure);
+  if (!input.batch) {
+    const error51 = results.find((item) => item instanceof Error);
+    if (error51) throw error51;
   }
   return results;
-}
-function packTranslationBatches(texts, options) {
-  const maxItems = options?.maxItems ?? TRANSLATE_BATCH_MAX_ITEMS;
-  const maxChars = options?.maxChars ?? TRANSLATE_BATCH_MAX_CHARS;
-  const packs = [];
-  let current = [];
-  let chars = 0;
-  for (const text of texts) {
-    if (current.length > 0 && (current.length >= maxItems || chars + text.length > maxChars)) {
-      packs.push(current);
-      current = [];
-      chars = 0;
-    }
-    current.push(text);
-    chars += text.length;
-  }
-  if (current.length > 0) packs.push(current);
-  return packs;
 }
 
 // server/translation-fallback.ts
@@ -48924,17 +48882,25 @@ function createTranslationClient(primary, backups, options) {
     error51.name = "TranslationRouteExhausted";
     return error51;
   }
-  const endpoints = [primary, ...backups];
-  async function run(messages, request, onDelta) {
+  const endpoints = [...backups];
+  endpoints.splice(Math.min(options.primaryPosition ?? 0, endpoints.length), 0, primary);
+  function canAdvance(error51, index) {
+    if (error51 instanceof EndpointUnavailable) return true;
+    if (!(error51 instanceof Error)) return false;
+    if (index > 0 && /^Translation endpoint returned HTTP (400|401|403|404)$/.test(error51.message)) return true;
+    return endpoints[index].protocol === "google-nmt" && error51.name === "InvalidCompletionError";
+  }
+  async function run(messages, request, onDelta, start = 0, onSuccess = options.onSuccess) {
     const deadline = Math.min(request?.deadline ?? Infinity, Date.now() + 2 * primary.timeoutMs);
     let emitted = false;
-    for (const [index, endpoint] of endpoints.entries()) {
+    for (let index = start; index < endpoints.length; index++) {
+      const endpoint = endpoints[index];
       if (request?.signal?.aborted) throw new LlmRequestCanceledError();
       if (deadline <= Date.now()) break;
       const timeoutMs = index === 0 ? primary.timeoutMs : Math.max(1, Math.min(primary.timeoutMs, Math.floor((deadline - Date.now()) / (endpoints.length - index))));
       const attempt = { ...request, deadline: Math.min(deadline, Date.now() + timeoutMs) };
       const success2 = (text) => {
-        options.onSuccess?.(index === 0 ? void 0 : endpoint);
+        onSuccess?.(endpoint === primary ? void 0 : endpoint);
         return text;
       };
       try {
@@ -48942,7 +48908,29 @@ function createTranslationClient(primary, backups, options) {
           const source = request?.translationSource ?? options.source;
           if (!source) continue;
           const rows = await translateNmt(source, endpoint.apiKey, attempt.deadline, request?.signal, options.fetchFn);
-          const result = source.nonce ? wrapTranslationBatch(rows, source.nonce) : rows[0];
+          if (source.batch) {
+            const producers = rows.map(() => endpoint);
+            if (rows.every((row) => row instanceof Error)) throw rows[0];
+            for (const [i, row] of rows.entries()) {
+              if (!(row instanceof Error) || !canAdvance(row, index) || index + 1 === endpoints.length) continue;
+              try {
+                rows[i] = await run(source.batch.messages(i), {
+                  signal: request?.signal,
+                  deadline,
+                  translationSource: { texts: [source.texts[i]], pair: source.pair }
+                }, void 0, index + 1, (provider) => {
+                  producers[i] = provider;
+                });
+              } catch (error51) {
+                if (isTranslationCanceled(error51)) throw error51;
+                rows[i] = error51 instanceof Error ? error51 : row;
+              }
+            }
+            source.batch.accept(rows, producers);
+            return "";
+          }
+          const result = rows[0];
+          if (result instanceof Error) throw result;
           if (!request?.buffered) onDelta?.(result);
           return success2(result);
         }
@@ -48964,7 +48952,7 @@ function createTranslationClient(primary, backups, options) {
           if (isTransportFailure(error51)) failure.name = "TranslationStreamInterrupted";
           throw failure;
         }
-        if (index > 0 && index + 1 < endpoints.length && error51 instanceof Error && /^Translation endpoint returned HTTP (401|404)$/.test(error51.message)) continue;
+        if (index + 1 < endpoints.length && canAdvance(error51, index)) continue;
         if (!(error51 instanceof EndpointUnavailable)) throw error51;
         if (index === endpoints.length - 1) {
           throw exhausted(error51.reason);
@@ -49300,6 +49288,65 @@ function restorePromptFragment(translated, lookup) {
   return restored === void 0 ? translated : `${prefix}${restored}`;
 }
 
+// server/translate-batch.ts
+var import_node_crypto2 = require("node:crypto");
+var TRANSLATE_BATCH_MAX_ITEMS = 40;
+var TRANSLATE_BATCH_MAX_CHARS = 8e4;
+function pickBatchNonce(texts) {
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const nonce = (0, import_node_crypto2.randomUUID)().replace(/-/g, "");
+    if (texts.every((text) => !text.includes(nonce))) return nonce;
+  }
+  throw new Error("Could not allocate a translation-batch nonce");
+}
+function wrapTranslationBatch(texts, nonce) {
+  const items = texts.map((text, index) => {
+    return `${translationItemOpen(nonce, index)}
+${text}
+${translationItemClose(nonce, index)}`;
+  });
+  return wrapTranslationInput(items.join("\n"));
+}
+function parseTranslationBatch(output, count, nonce) {
+  if (count < 1) return [];
+  const results = [];
+  let searchFrom = 0;
+  for (let index = 0; index < count; index += 1) {
+    const open3 = translationItemOpen(nonce, index);
+    const close = translationItemClose(nonce, index);
+    const start = output.indexOf(open3, searchFrom);
+    if (start < 0) return null;
+    const contentStart = start + open3.length;
+    const end = output.indexOf(close, contentStart);
+    if (end < 0) return null;
+    let item = output.slice(contentStart, end);
+    if (item.startsWith("\n")) item = item.slice(1);
+    if (item.endsWith("\n")) item = item.slice(0, -1);
+    if (item.trim().length === 0) return null;
+    results.push(item);
+    searchFrom = end + close.length;
+  }
+  return results;
+}
+function packTranslationBatches(texts, options) {
+  const maxItems = options?.maxItems ?? TRANSLATE_BATCH_MAX_ITEMS;
+  const maxChars = options?.maxChars ?? TRANSLATE_BATCH_MAX_CHARS;
+  const packs = [];
+  let current = [];
+  let chars = 0;
+  for (const text of texts) {
+    if (current.length > 0 && (current.length >= maxItems || chars + text.length > maxChars)) {
+      packs.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(text);
+    chars += text.length;
+  }
+  if (current.length > 0) packs.push(current);
+  return packs;
+}
+
 // server/translate.ts
 var step4 = createStepTracer();
 var ORIGINAL_FRAGMENT_KEY_PREFIX = "user-original:v1:";
@@ -49376,7 +49423,7 @@ function createTranslator(deps) {
     if (!values.fallbackEndpoints?.length || deps.allowFallback?.(key)) return values;
     return { ...values, fallbackEndpoints: void 0 };
   }
-  const claudePrefix = (id2) => deps.allowFallback?.(id2) ? "claude:" : "";
+  const claudePrefix = (id2) => deps.originalNamespace ?? (deps.allowFallback?.(id2) ? "claude:" : "");
   function lookupTranslation(key, values) {
     const primary = cache.get(key);
     if (primary !== void 0) return primary;
@@ -49479,6 +49526,7 @@ function createTranslator(deps) {
       values.fallbackEndpoints,
       {
         fetchFn: deps.fetchFn,
+        primaryPosition: values.primaryPosition,
         source: { texts: [text], pair },
         onSuccess: (backup) => {
           source.prefix = backup ? backupPrefix(backup) : "";
@@ -49699,6 +49747,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
         })
       }
     ];
+    let positional;
     const output = await runInTranslationSession(
       first,
       "display",
@@ -49706,19 +49755,32 @@ ${snapshot.memory}` : prepared.systemPrompt;
         () => completeStreamFirst(first.client, messages, void 0, {
           signal: sessionSignal,
           buffered: true,
-          translationSource: { texts: packTexts, pair, nonce }
+          translationSource: {
+            texts: packTexts,
+            pair,
+            batch: {
+              messages: (i) => requestMessagesAtExecution(packPrepared[i]),
+              accept(rows, producers) {
+                positional = rows;
+                producers.forEach((producer, i) => {
+                  packPrepared[i].source.prefix = producer ? backupPrefix(producer) : "";
+                  packPrepared[i].source.nmt = producer?.protocol === "google-nmt";
+                });
+              }
+            }
+          }
         }),
         { signal: sessionSignal, priority }
       ),
       signal
     );
-    const parsed = parseTranslationBatch(output, packTexts.length, nonce);
+    const parsed = positional ?? parseTranslationBatch(output, packTexts.length, nonce);
     if (parsed === null) return null;
     parsed.forEach((translated, offset) => {
       const prepared = packPrepared[offset];
       const source = packTexts[offset];
-      if (prepared !== void 0 && source !== void 0) {
-        Object.assign(prepared.source, first.source);
+      if (prepared !== void 0 && source !== void 0 && typeof translated === "string") {
+        if (!positional) Object.assign(prepared.source, first.source);
         commitTranslation(prepared, source, translated, direction);
       }
     });
@@ -49755,16 +49817,45 @@ ${snapshot.memory}` : prepared.systemPrompt;
         const parts = promptTranslationParts(original);
         if (parts === null) continue;
         const display = translated.slice(parts.prefix.length);
-        cache.set(claudePrefix(options?.contextKey) + promptDisplayKey(values, parts.body, scope), display);
+        const providers = /* @__PURE__ */ new Set();
+        for (const fragment of variant) {
+          const part = promptTranslationParts(fragment.original);
+          if (!part || fragment.original === fragment.translated) continue;
+          const rawKey = promptDisplayKey(values, part.body, scope).slice(PROMPT_DISPLAY_KEY_PREFIX.length);
+          const result = fragment.translated.slice(part.prefix.length);
+          if (cache.get(rawKey) === result) continue;
+          for (const endpoint of values.fallbackEndpoints ?? []) {
+            const prefix = backupPrefix(endpoint);
+            if (cache.get(prefix + rawKey) === result) providers.add(prefix);
+          }
+        }
+        const namespace = claudePrefix(options?.contextKey);
+        const write = (key) => {
+          if (providers.size) cache.set("routed:" + key, JSON.stringify({ providers: [...providers], display }));
+          else cache.set(namespace + key, display);
+        };
+        write(promptDisplayKey(values, parts.body, scope));
         if (scope !== void 0) {
-          cache.set(claudePrefix(options?.contextKey) + promptDisplayKey(values, parts.body), display);
+          write(promptDisplayKey(values, parts.body));
         }
       }
     },
     async restorePromptDisplay(text, options) {
       const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
       const scope = promptDisplayScope(values, options?.contextKey);
-      const read = (key) => cache.get(claudePrefix(options?.contextKey) + key) ?? cache.get(key);
+      const read = (key) => {
+        const saved = cache.get(claudePrefix(options?.contextKey) + key) ?? cache.get(key);
+        if (saved !== void 0 || !values.fallbackEndpoints?.length) return saved;
+        const raw = cache.get("routed:" + key);
+        if (!raw) return void 0;
+        try {
+          const { providers, display } = JSON.parse(raw);
+          const enabled = values.fallbackEndpoints.map(backupPrefix);
+          if (typeof display === "string" && Array.isArray(providers) && providers.every((p) => enabled.includes(p))) return display;
+        } catch {
+        }
+        return void 0;
+      };
       const own = read(promptDisplayKey(values, text, scope));
       if (own !== void 0 || scope === void 0) return own;
       return read(promptDisplayKey(values, text));
@@ -49915,6 +50006,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
                 context.signal.addEventListener("abort", leavePack, { once: true });
                 const parsed = await packWork;
                 const translated = parsed?.[position];
+                if (translated instanceof Error) throw translated;
                 if (translated !== void 0) return translated;
                 return fallbackLane(() => streamProducer(prepared, source, direction, priority)(context));
               },
@@ -49981,7 +50073,7 @@ function backupPrefix(endpoint) {
 function routeDigest(values) {
   const backups = values.fallbackEndpoints;
   if (!backups?.length) return void 0;
-  return digest(JSON.stringify(backups.map(({ baseUrl, model, protocol }) => [baseUrl, model, protocol])));
+  return digest(JSON.stringify([values.primaryPosition ?? 0, backups.map(backupPrefix)]));
 }
 function digest(value) {
   return (0, import_node_crypto3.createHash)("sha256").update(value, "utf8").digest("hex");
@@ -53082,7 +53174,12 @@ function createTranslateClaudeProvider(deps) {
   const forkClaudeSession = deps.forkSession ?? ((id2, options) => forkSession.forkSession(id2, options));
   const listeners = /* @__PURE__ */ new Set();
   const sessions = /* @__PURE__ */ new Map();
-  const translator = createTranslator({ ...deps, backendFactory: void 0 });
+  const translator = createTranslator({
+    ...deps,
+    backendFactory: void 0,
+    // Session-list titles are local to this provider and have no live agent ID.
+    originalNamespace: "claude:"
+  });
   const unregisterForks = /* @__PURE__ */ new Map();
   const versionCache = /* @__PURE__ */ new Map();
   const context = {

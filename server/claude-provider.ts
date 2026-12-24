@@ -379,7 +379,11 @@ export function createTranslateClaudeProvider(deps: ClaudeProviderDeps): Provide
   const sessions = new Map<string, ClaudeSession>();
   // The agent-scoped transcript outlives each provider session. Bind hidden
   // queries to the owning session at call time, outside the transcript cache.
-  const translator = createTranslator({ ...deps, backendFactory: undefined });
+  const translator = createTranslator({
+    ...deps, backendFactory: undefined,
+    // Session-list titles are local to this provider and have no live agent ID.
+    originalNamespace: "claude:",
+  });
   const unregisterForks = new Map<string, () => void>();
   // The installed binary can change, so keep one short-lived probe per path.
   const versionCache = new Map<string | null, { until: number; value: Promise<string | undefined> }>();
