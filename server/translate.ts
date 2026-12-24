@@ -916,7 +916,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
             if (cache.get(prefix + rawKey) === result) providers.add(prefix);
           }
         }
-        const namespace = claudePrefix(options?.contextKey);
+        const namespace = deps.allowFallback?.(options?.contextKey) ? "claude:" : "";
         const write = (key: string) => {
           if (providers.size) cache.set("routed:" + key, JSON.stringify({ providers: [...providers], display }));
           else cache.set(namespace + key, display);
