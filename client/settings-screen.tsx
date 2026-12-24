@@ -30,9 +30,7 @@ import {
 
 type ReadySettings = Extract<SettingsState<typeof translateSettings.schema>, { status: "ready" }>;
 
-type FallbackEndpoint = NonNullable<TranslateSettingsValues["fallbackEndpoints"]>[number];
-
-type FallbackDraft = FallbackEndpoint & { rowId: number; keyVersion: number };
+import { loadOrder, moveRow, saveOrder, type FallbackDraft, type FallbackEndpoint } from "./endpoint-order";
 
 interface Draft {
   revision: string;
@@ -71,10 +69,7 @@ interface Draft {
 
 function draftFrom(settings: ReadySettings): Draft {
   const values = settings.values;
-  const endpointOrder: Draft["endpointOrder"] = (values.fallbackEndpoints ?? []).map(
-    (endpoint, rowId) => ({ ...endpoint, rowId, keyVersion: 0 }),
-  );
-  endpointOrder.splice(Math.max(0, values.primaryPosition ?? 0), 0, null);
+  const endpointOrder = loadOrder(values);
   return {
     revision: settings.revision,
     endpointBaseUrl: values.endpointBaseUrl,
@@ -224,14 +219,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
   }
 
   function moveEndpoint(rowId: number | undefined, offset: -1 | 1) {
-    patch(({ endpointOrder }) => {
-      const index = endpointOrder.findIndex((entry) => entry?.rowId === rowId);
-      const target = index + offset;
-      if (index < 0 || target < 0 || target >= endpointOrder.length) return {};
-      const next = [...endpointOrder];
-      [next[index], next[target]] = [next[target], next[index]];
-      return { endpointOrder: next };
-    });
+    patch(({ endpointOrder }) => ({ endpointOrder: moveRow(endpointOrder, rowId, offset) }));
   }
 
   const pickProvider = useCallback(
@@ -406,9 +394,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
       .trim()
       .split(/\s+/)
       .filter((part) => part.length > 0);
-    const fallbackEndpoints = active.endpointOrder
-      .filter((row) => row !== null)
-      .map(({ rowId, keyVersion, ...endpoint }) => endpoint);
+    const { fallbackEndpoints, primaryPosition } = saveOrder(active.endpointOrder);
     if (fallbackEndpoints.some((entry) => entry.protocol === "google-nmt" &&
       (!entry.apiKey.trim() || !isNmtPair(active.userLanguage, active.agentLanguage)))) {
       setDraftError(t("invalidNmt"));
@@ -426,7 +412,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
         endpointProtocol: active.endpointProtocol,
         endpointFastMode: active.endpointFastMode,
         fallbackEndpoints,
-        primaryPosition: active.endpointOrder.indexOf(null),
+        primaryPosition,
         translationReasoningEffort: active.reasoningEffort,
         // An unedited copy of the seeded built-in template resolves to the
         // same prompt, but saved verbatim it would stop following built-in

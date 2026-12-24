@@ -140,3 +140,30 @@ it("sends only damaged items to the next configured service", async () => {
   expect(await tr.getCachedTranslation("run `foo`","agent-to-user")).toBe("执行 `foo`");
   expect(await tr.getCachedTranslation("one","agent-to-user")).toBeUndefined();
 });
+
+it.each([
+  [{ message: "Daily Limit Exceeded" }, true],
+  [{ message: "User Rate Limit Exceeded" }, true],
+  [{ errors: [{ reason: "userRateLimitExceeded" }] }, true],
+  [{ message: "Permission denied", status: "PERMISSION_DENIED" }, false],
+] as const)("Google-first 403 distinguishes quota from access denial: %o", async (error, quota) => {
+  const settings = translateSettings.schema.parse({userLanguage:"zh-CN",agentLanguage:"en",translationContextEnabled:false,
+    endpointBaseUrl:"https://primary.example",endpointModel:"m",fallbackEndpoints:[backup],primaryPosition:1});
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({error},{status:403}))
+    .mockResolvedValueOnce(Response.json({output:[{type:"message",content:[{type:"output_text",text:"检查"}]}]}));
+  const tr = createTranslator({loadConfig:async()=>settings,fetchFn,allowFallback:()=>true});
+  const result = tr.translate("    Note (important): restart", "agent-to-user");
+  if (quota) await expect(result).resolves.toBe("检查");
+  else await expect(result).rejects.toThrow("403");
+  expect(fetchFn).toHaveBeenCalledTimes(quota ? 2 : 1);
+});
+
+it("keeps a sibling translation when an oversized item cannot be sent", async () => {
+  const settings = translateSettings.schema.parse({userLanguage:"zh-CN",agentLanguage:"en",translationContextEnabled:false,
+    endpointBaseUrl:"https://primary.example",endpointModel:"m",fallbackEndpoints:[backup]});
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("",{status:402})).mockResolvedValueOnce(answer(["OK"]));
+  const tr = createTranslator({loadConfig:async()=>settings,fetchFn,allowFallback:()=>true});
+  await expect(tr.translateMany(["好的","文".repeat(32000)],"user-to-agent")).rejects.toThrow();
+  expect(await tr.getCachedTranslation("好的","user-to-agent")).toBe("OK");
+  expect(JSON.parse(String(fetchFn.mock.calls[1][1]?.body)).q).toEqual(["好的"]);
+});

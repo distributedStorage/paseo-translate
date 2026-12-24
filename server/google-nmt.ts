@@ -17,7 +17,7 @@ export interface TranslationSource {
 // can move an identifier to a different place in the translated sentence.
 const literal = /\x60+[^\x60\r\n]*\x60+|https?:\/\/[^\s)\]]+|!?\[[^\[\]]*\]\([^()]*\)|(?:\b[\w.-]{1,256})?\/[\w.\/-]+|--[\w-]+|\b[a-zA-Z0-9]+(?:[_.][a-zA-Z0-9]+)+\b|\b[a-z]+[A-Z]\w*\b|\*\*|~~|__|\|/g;
 
-function plan(texts: readonly string[]) {
+function plan(texts: readonly string[], batch: boolean) {
   const queries: string[] = [];
   const used = new Set(texts.flatMap(text => text.match(/__PT[0-9]+_/g) ?? []));
   let id = 0;
@@ -37,13 +37,18 @@ function plan(texts: readonly string[]) {
       // Four spaces also occur in ordinary nested lists. Preserve code-like
       // indentation, but do not silently skip prose.
       if (/^(?: {4}|\t)/.test(line) && !/\p{Script=Han}/u.test(line) &&
-          /^\s*(?:[{}]|(?:const|let|var|def|class|function|import|return)\s|[\w.]+\s*[=(])/.test(line)) return () => line;
+          /^\s*(?:[{}]|(?:const|let|var|def|class|function)\s|[\w.]+(?:\s*=|\())/.test(line)) return () => line;
       const start = /^\s*(?:(?:#+|>|[-+*]|\d+[.)])\s+)*/.exec(line)![0];
       const body = line.slice(start.length).trimEnd();
       const end = line.slice(start.length + body.length);
       const originals: string[] = [];
       const masked = body.replace(literal, part => prefix + (originals.push(part) - 1) + "__");
       if (!/[\p{L}]/u.test(masked.replace(token, ""))) return () => line;
+      if (Buffer.byteLength(JSON.stringify(masked)) >= 94_000) {
+        const error = new InvalidCompletionError("Line exceeds the Google NMT request limit");
+        if (!batch) throw error;
+        return () => { throw error; };
+      }
       const index = queries.push(masked) - 1;
       return (answers: string[]) => {
         const seen = new Set<number>();
@@ -66,6 +71,18 @@ function plan(texts: readonly string[]) {
   }) };
 }
 
+// Basic v2 uses 403 both for access denial and for exhausted quota.
+function isGoogleQuota(body: string): boolean {
+  try {
+    const error = JSON.parse(body)?.error;
+    return /^(?:Daily Limit Exceeded|User Rate Limit Exceeded)\.?$/i.test(error?.message) ||
+      (Array.isArray(error?.errors) && error.errors.some((entry: { reason?: string }) =>
+        entry?.reason === "dailyLimitExceeded" || entry?.reason === "userRateLimitExceeded"));
+  } catch {
+    return false;
+  }
+}
+
 function invalid() {
   return new InvalidCompletionError("Google NMT did not preserve the translation structure");
 }
@@ -77,13 +94,12 @@ export async function translateNmt(input: TranslationSource, apiKey: string, dea
   const target = nmtLanguage(input.pair.target);
   if (!source || !target || source === target || !apiKey) throw new InvalidCompletionError("Invalid Google NMT settings");
   if (signal?.aborted) throw new LlmRequestCanceledError();
-  const { queries, restore } = plan(input.texts);
+  const { queries, restore } = plan(input.texts, !!input.batch);
   const base = { source, target, model: "nmt", format: "text" };
   const chunks: string[][] = [];
   let bytes = 0;
   for (const text of queries) {
     const size = Buffer.byteLength(JSON.stringify(text)) + 1;
-    if (size > 94_000) throw new InvalidCompletionError("Line exceeds the Google NMT request limit");
     if (!chunks.length || chunks[chunks.length - 1].length === 128 || bytes + size > 94_000) {
       chunks.push([]);
       bytes = 0;
@@ -108,6 +124,9 @@ export async function translateNmt(input: TranslationSource, apiKey: string, dea
         body: JSON.stringify({ ...base, q }), signal: controller.signal as RequestInit["signal"],
       });
       const body = await readBoundedResponseText(response);
+      if (response.status === 403 && isGoogleQuota(body)) {
+        throw new EndpointUnavailable("Google NMT quota exceeded", "quota", "quota");
+      }
       if (!response.ok) throw httpError(response.status, body);
       let rows: unknown;
       try { rows = JSON.parse(body)?.data?.translations; } catch { throw invalid(); }

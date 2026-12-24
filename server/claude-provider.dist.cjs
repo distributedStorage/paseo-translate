@@ -48748,7 +48748,7 @@ function resolveTranslationBatchSystemPrompt(settings, pair) {
 
 // server/google-nmt.ts
 var literal2 = /\x60+[^\x60\r\n]*\x60+|https?:\/\/[^\s)\]]+|!?\[[^\[\]]*\]\([^()]*\)|(?:\b[\w.-]{1,256})?\/[\w.\/-]+|--[\w-]+|\b[a-zA-Z0-9]+(?:[_.][a-zA-Z0-9]+)+\b|\b[a-z]+[A-Z]\w*\b|\*\*|~~|__|\|/g;
-function plan(texts) {
+function plan(texts, batch) {
   const queries = [];
   const used = new Set(texts.flatMap((text) => text.match(/__PT[0-9]+_/g) ?? []));
   let id2 = 0;
@@ -48768,13 +48768,20 @@ function plan(texts) {
         return () => line;
       }
       if (!line.trim()) return () => line;
-      if (/^(?: {4}|\t)/.test(line) && !new RegExp("\\p{Script=Han}", "u").test(line) && /^\s*(?:[{}]|(?:const|let|var|def|class|function|import|return)\s|[\w.]+\s*[=(])/.test(line)) return () => line;
+      if (/^(?: {4}|\t)/.test(line) && !new RegExp("\\p{Script=Han}", "u").test(line) && /^\s*(?:[{}]|(?:const|let|var|def|class|function)\s|[\w.]+(?:\s*=|\())/.test(line)) return () => line;
       const start = /^\s*(?:(?:#+|>|[-+*]|\d+[.)])\s+)*/.exec(line)[0];
       const body = line.slice(start.length).trimEnd();
       const end = line.slice(start.length + body.length);
       const originals = [];
       const masked = body.replace(literal2, (part) => prefix + (originals.push(part) - 1) + "__");
       if (!/[\p{L}]/u.test(masked.replace(token, ""))) return () => line;
+      if (Buffer.byteLength(JSON.stringify(masked)) >= 94e3) {
+        const error51 = new InvalidCompletionError("Line exceeds the Google NMT request limit");
+        if (!batch) throw error51;
+        return () => {
+          throw error51;
+        };
+      }
       const index = queries.push(masked) - 1;
       return (answers) => {
         const seen = /* @__PURE__ */ new Set();
@@ -48799,6 +48806,14 @@ function plan(texts) {
     }
   }) };
 }
+function isGoogleQuota(body) {
+  try {
+    const error51 = JSON.parse(body)?.error;
+    return /^(?:Daily Limit Exceeded|User Rate Limit Exceeded)\.?$/i.test(error51?.message) || Array.isArray(error51?.errors) && error51.errors.some((entry) => entry?.reason === "dailyLimitExceeded" || entry?.reason === "userRateLimitExceeded");
+  } catch {
+    return false;
+  }
+}
 function invalid() {
   return new InvalidCompletionError("Google NMT did not preserve the translation structure");
 }
@@ -48807,13 +48822,12 @@ async function translateNmt(input, apiKey, deadline, signal, fetchFn = fetch) {
   const target = nmtLanguage(input.pair.target);
   if (!source || !target || source === target || !apiKey) throw new InvalidCompletionError("Invalid Google NMT settings");
   if (signal?.aborted) throw new LlmRequestCanceledError();
-  const { queries, restore } = plan(input.texts);
+  const { queries, restore } = plan(input.texts, !!input.batch);
   const base = { source, target, model: "nmt", format: "text" };
   const chunks = [];
   let bytes = 0;
   for (const text of queries) {
     const size = Buffer.byteLength(JSON.stringify(text)) + 1;
-    if (size > 94e3) throw new InvalidCompletionError("Line exceeds the Google NMT request limit");
     if (!chunks.length || chunks[chunks.length - 1].length === 128 || bytes + size > 94e3) {
       chunks.push([]);
       bytes = 0;
@@ -48843,6 +48857,9 @@ async function translateNmt(input, apiKey, deadline, signal, fetchFn = fetch) {
         signal: controller.signal
       });
       const body = await readBoundedResponseText(response);
+      if (response.status === 403 && isGoogleQuota(body)) {
+        throw new EndpointUnavailable("Google NMT quota exceeded", "quota", "quota");
+      }
       if (!response.ok) throw httpError(response.status, body);
       let rows;
       try {
@@ -53178,7 +53195,8 @@ function createTranslateClaudeProvider(deps) {
     ...deps,
     backendFactory: void 0,
     // Session-list titles are local to this provider and have no live agent ID.
-    originalNamespace: "claude:"
+    originalNamespace: "claude:",
+    allowFallback: (id2) => id2 === void 0 || deps.allowFallback?.(id2) === true
   });
   const unregisterForks = /* @__PURE__ */ new Map();
   const versionCache = /* @__PURE__ */ new Map();
