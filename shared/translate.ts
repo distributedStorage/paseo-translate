@@ -101,6 +101,24 @@ export const TRANSLATION_CACHE_CHAR_CAPACITY = 40_000_000;
 export const translateDirectionSchema = z.enum(["user-to-agent", "agent-to-user"]);
 export type TranslateDirection = z.output<typeof translateDirectionSchema>;
 
+export const MAX_FALLBACK_ENDPOINTS = 4;
+
+const fallbackEndpoint = z.object({
+  baseUrl: z.string().trim().url().refine((raw) => {
+    try {
+      const url = new URL(raw);
+      const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+      return !url.username && !url.password && !/[?#]/.test(raw) &&
+        (url.protocol === "https:" || (local && url.protocol === "http:"));
+    } catch {
+      return false;
+    }
+  }),
+  apiKey: z.string().trim(),
+  model: z.string().trim().min(1),
+  protocol: z.enum(["responses", "chat-completions"]),
+});
+
 /**
  * Settings live on the host and survive plugin reloads. Every field has a
  * default so a fresh install parses as `ready` and the settings form opens;
@@ -126,6 +144,7 @@ export const translateSettings = defineSettings({
     endpointProtocol: z.enum(["responses", "chat-completions"]).default("responses"),
     /** Opt in to Fast processing. Unset leaves the endpoint's default tier intact. */
     endpointFastMode: z.boolean().optional(),
+    fallbackEndpoints: z.array(fallbackEndpoint).max(MAX_FALLBACK_ENDPOINTS).optional(),
     /**
      * Reasoning effort sent with each translation request (OpenAI-compatible).
      * "default" omits the parameter; "none" sends reasoning_effort "none" to

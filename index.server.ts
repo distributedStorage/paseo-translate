@@ -15,6 +15,7 @@ import { CLAUDE_CACHE_OPTIONS_KEY, claudeCacheSettings, claudeCacheStatusRpc,
   claudeCacheConfigureRpc } from "./shared/claude-cache-compaction";
 import { createClaudeSessionForkHandler } from "./server/claude-session-fork";
 import { forkClaudeSessionRpc } from "./shared/claude-session-fork";
+import { createTranslationScope } from "./server/translation-scope";
 import { createTranslateHandler } from "./server/translate";
 import {
   createTranslateStreamCancelHandler,
@@ -135,7 +136,9 @@ export default function contribute(server: PluginServerContext) {
   // conversation. The direct providers key it by agent id (injected into the
   // session env below); the ACP proxy keys it by the inner ACP session id,
   // which is restart-stable but separate from the display path's agent id.
+  const scope = createTranslationScope();
   const context = createTranslationContextManager({
+    allowFallback: scope.allowFallback,
     loadConfig,
     promptCacheKeys,
     memoryStore: contextMemoryStore,
@@ -219,15 +222,26 @@ export default function contribute(server: PluginServerContext) {
   // scopes by agent id) and memories would orphan on every restart.
   const offSessionOpen = server.before("agent.session_open", ({ request }) => {
     if (!(TRANSLATE_PROVIDER_IDS as readonly string[]).includes(request.provider)) return;
+    scope.record(request.agentId, request.provider);
     return { ...request, env: { ...request.env, [TRANSLATE_AGENT_ID_ENV]: request.agentId } };
   });
   server.registerProvider(withNotificationTranslation(createTranslateProvider(deps), deps));
-  server.registerProvider(withNotificationTranslation(createTranslateClaudeProvider({ ...deps, forkCoordinator, cacheCoordinator }), deps));
+  server.registerProvider(withNotificationTranslation(createTranslateClaudeProvider({ ...deps, allowFallback: () => true, forkCoordinator, cacheCoordinator }), deps));
   handleTraced(server, step, forkClaudeSessionRpc, createClaudeSessionForkHandler({ coordinator: forkCoordinator }));
   server.registerProvider(withNotificationTranslation(createTranslateCodexProvider(deps), deps));
-  handleTraced(server, step, translateTextRpc, createTranslateHandler(deps));
-  const streamManager = createTranslateStreamManager(deps);
-  handleTraced(server, step, translateStreamStartRpc, createTranslateStreamStartHandler(streamManager));
+  // Display RPCs are shared. Only opt in for Claude sessions identified by the host.
+  const displayDeps = { ...deps, allowFallback: scope.allowFallback };
+  const translate = createTranslateHandler(displayDeps);
+  handleTraced(server, step, translateTextRpc, async (input, context) => {
+    if ((await loadConfig()).fallbackEndpoints?.length) await scope.resolve(input.sessionKey, context);
+    return translate(input);
+  });
+  const streamManager = createTranslateStreamManager(displayDeps);
+  const start = createTranslateStreamStartHandler(streamManager);
+  handleTraced(server, step, translateStreamStartRpc, async (input, context) => {
+    if ((await loadConfig()).fallbackEndpoints?.length) await scope.resolve(input.sessionKey, context);
+    return start(input);
+  });
   handleTraced(server, step, translateStreamPollRpc, createTranslateStreamPollHandler(streamManager));
   handleTraced(server, step, translateStreamCancelRpc, createTranslateStreamCancelHandler(streamManager));
   handleTraced(server, step, translateProvidersRpc, createProvidersHandler());

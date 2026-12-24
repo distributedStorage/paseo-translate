@@ -33289,6 +33289,7 @@ var import_provider = require("@getpaseo/plugin/server/provider");
 var import_node_crypto3 = require("node:crypto");
 
 // shared/translation-retry.ts
+var TRANSLATION_ROUTE_FAILED = "Translation endpoints unavailable";
 var TRANSLATION_BUSY_MESSAGE = "Translation is busy; try again in a moment";
 function isPermanentTranslationHttpRefusal(error51) {
   const message = error51 instanceof Error ? error51.message : String(error51);
@@ -33372,6 +33373,27 @@ var LlmRequestCanceledError = class extends Error {
 function isTranslationCanceled(error51) {
   return error51 instanceof LlmRequestCanceledError || error51 instanceof Error && error51.name === "LlmRequestCanceledError";
 }
+var EndpointUnavailable = class extends Error {
+  constructor(message, reason, cause) {
+    super(message, { cause });
+    this.reason = reason;
+  }
+};
+function httpError(status, body, message) {
+  if (status === 402 || status === 408 || status === 429 || status >= 500) {
+    return new EndpointUnavailable(message, `HTTP ${status}`);
+  }
+  if (status === 400 || status === 403) {
+    try {
+      const code = JSON.parse(body)?.error?.code;
+      if (["insufficient_quota", "billing_hard_limit_reached", "insufficient_balance"].includes(code)) {
+        return new EndpointUnavailable(message, "billing");
+      }
+    } catch {
+    }
+  }
+  return new Error(message);
+}
 function createLlmClient(config2, options = {}) {
   const fetchFn = options.fetchFn ?? fetch;
   async function postCompletions(messages, stream, signal) {
@@ -33390,7 +33412,7 @@ function createLlmClient(config2, options = {}) {
     };
     const touch = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => controller.abort(), config2.timeoutMs);
+      timer = setTimeout(() => controller.abort(), config2.streamIdleMs ?? config2.timeoutMs);
     };
     try {
       const body = config2.protocol === "responses" ? buildResponsesBody(config2, messages, stream) : buildChatBody(config2, messages, stream);
@@ -33410,9 +33432,12 @@ function createLlmClient(config2, options = {}) {
     } catch (error51) {
       release();
       if (signal?.aborted) throw new LlmRequestCanceledError();
-      throw new Error(
+      const code = error51?.cause?.code;
+      if (code && /CERT|TLS|SSL/.test(code)) throw new Error("Translation endpoint TLS validation failed");
+      throw new EndpointUnavailable(
         `Translation endpoint request failed after ${config2.timeoutMs}ms (${url2}): ${describeError(error51)}`,
-        { cause: error51 }
+        controller.signal.aborted ? "timeout" : "network",
+        error51
       );
     }
   }
@@ -33421,20 +33446,21 @@ function createLlmClient(config2, options = {}) {
       const signal = requestOptions?.signal;
       const { response, url: url2, release, abort } = await postCompletions(messages, false, signal);
       let body;
-      let status;
-      let ok2;
+      const status = response.status;
+      const ok2 = response.ok;
       try {
-        status = response.status;
-        ok2 = response.ok;
         const doneBody = step.start("http.body");
         body = await readBoundedResponseText(response).finally(doneBody);
         createSizeWatch({ label: "llm.resp" }).report(body.length);
       } catch (error51) {
         abort();
         if (signal?.aborted) throw new LlmRequestCanceledError();
-        throw new Error(
+        if (!ok2) throw httpError(status, "", `Translation endpoint returned HTTP ${status}`);
+        if (error51 instanceof Error && error51.message.startsWith("Translation endpoint response exceeded")) throw error51;
+        throw new EndpointUnavailable(
           `Translation endpoint request failed after ${config2.timeoutMs}ms (${url2}): ${describeError(error51)}`,
-          { cause: error51 }
+          "response interrupted",
+          error51
         );
       } finally {
         release();
@@ -33444,7 +33470,7 @@ function createLlmClient(config2, options = {}) {
         }
       }
       if (!ok2) {
-        throw new Error(`Translation endpoint returned HTTP ${status}: ${excerpt(body)}`);
+        throw httpError(status, body, `Translation endpoint returned HTTP ${status}: ${excerpt(body)}`);
       }
       let content;
       try {
@@ -33466,12 +33492,14 @@ function createLlmClient(config2, options = {}) {
       try {
         if (!response.ok) {
           const body = await readBoundedResponseText(response).catch(() => "");
-          throw new Error(
+          throw httpError(
+            response.status,
+            body,
             `Translation endpoint refused the stream (HTTP ${response.status}): ${excerpt(body)}`
           );
         }
         if (response.body === null) {
-          throw new Error("Translation endpoint returned an empty stream");
+          throw new EndpointUnavailable("Translation endpoint returned an empty stream", "empty stream");
         }
         const contentType = response.headers.get("content-type") ?? "";
         if (!contentType.includes("text/event-stream")) {
@@ -33494,18 +33522,28 @@ function createLlmClient(config2, options = {}) {
           return content;
         }
         try {
+          let waitingForText = config2.streamIdleMs !== void 0;
           return await readSseDeltas(
             response.body,
-            onDelta,
+            (delta) => {
+              if (waitingForText && delta.length) {
+                waitingForText = false;
+                touch();
+              }
+              onDelta(delta);
+            },
             (parsed) => readStreamDelta(config2.protocol, parsed),
-            touch
+            () => {
+              if (!waitingForText) touch();
+            }
           );
         } catch (error51) {
           if (signal?.aborted) throw new LlmRequestCanceledError();
           if (error51 instanceof Error && error51.name === "AbortError") {
-            throw new Error(
+            throw new EndpointUnavailable(
               `Translation endpoint stream stalled for ${config2.timeoutMs}ms (${url2})`,
-              { cause: error51 }
+              "stream timeout",
+              error51
             );
           }
           throw error51;
@@ -33620,7 +33658,10 @@ async function readSseDeltas(body, onDelta, readDelta, onChunk) {
   try {
     for (; ; ) {
       const doneRead = step.start("sse.read");
-      const { done, value } = await reader.read().finally(doneRead);
+      const { done, value } = await reader.read().catch((error51) => {
+        if (error51 instanceof Error && error51.name === "AbortError") throw error51;
+        throw new EndpointUnavailable("Translation stream interrupted", "connection lost", error51);
+      }).finally(doneRead);
       if (value !== void 0) {
         receivedBytes += value.byteLength;
         wire.report(receivedBytes);
@@ -33681,7 +33722,7 @@ async function readSseDeltas(body, onDelta, readDelta, onChunk) {
       }
     }
     if (accumulated.length === 0) {
-      throw new Error("Translation endpoint streamed no message text");
+      throw new EndpointUnavailable("Translation endpoint streamed no message text", "empty stream");
     }
     return accumulated;
   } finally {
@@ -33779,9 +33820,46 @@ async function completeStreamFirst(client, messages, onDelta = () => void 0, opt
     if (isTranslationCanceled(error51) || options?.signal?.aborted) {
       throw isTranslationCanceled(error51) ? error51 : new LlmRequestCanceledError();
     }
+    if (error51 instanceof Error && error51.message.startsWith(TRANSLATION_ROUTE_FAILED)) throw error51;
     if (isPermanentTranslationHttpRefusal(error51)) throw error51;
     return client.complete(messages, options);
   }
+}
+
+// server/translation-fallback.ts
+function createTranslationClient(primary, backups, options) {
+  if (!backups?.length) return createLlmClient(primary, options);
+  const endpoints = [primary, ...backups];
+  async function run(messages, request, onDelta) {
+    const deadline = Date.now() + primary.timeoutMs;
+    let emitted = false;
+    for (const [index, endpoint] of endpoints.entries()) {
+      if (request?.signal?.aborted) throw new LlmRequestCanceledError();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const timeoutMs = Math.max(1, Math.floor(remaining / (endpoints.length - index)));
+      const client = createLlmClient({ ...endpoint, timeoutMs, streamIdleMs: primary.timeoutMs }, options);
+      try {
+        if (!onDelta) return await client.complete(messages, request);
+        return await client.stream(messages, (delta) => {
+          if (delta) emitted = true;
+          onDelta(delta);
+        }, request);
+      } catch (error51) {
+        if (request?.signal?.aborted || isTranslationCanceled(error51)) throw new LlmRequestCanceledError();
+        if (emitted) throw new Error(TRANSLATION_ROUTE_FAILED + " (stream interrupted)");
+        if (!(error51 instanceof EndpointUnavailable)) throw error51;
+        if (index === endpoints.length - 1) {
+          throw new Error(TRANSLATION_ROUTE_FAILED + " (" + error51.reason + ")");
+        }
+      }
+    }
+    throw new Error(TRANSLATION_ROUTE_FAILED + " (timeout)");
+  }
+  return {
+    complete: (messages, request) => run(messages, request),
+    stream: (messages, onDelta, request) => run(messages, request, onDelta)
+  };
 }
 
 // server/translation-inflight.ts
@@ -48542,6 +48620,21 @@ var TRANSLATION_TEXT_LIMIT = 1e5;
 var TRANSLATION_CACHE_CAPACITY = 1e4;
 var TRANSLATION_CACHE_CHAR_CAPACITY = 4e7;
 var translateDirectionSchema = external_exports.enum(["user-to-agent", "agent-to-user"]);
+var MAX_FALLBACK_ENDPOINTS = 4;
+var fallbackEndpoint = external_exports.object({
+  baseUrl: external_exports.string().trim().url().refine((raw) => {
+    try {
+      const url2 = new URL(raw);
+      const local = ["localhost", "127.0.0.1", "[::1]"].includes(url2.hostname);
+      return !url2.username && !url2.password && !/[?#]/.test(raw) && (url2.protocol === "https:" || local && url2.protocol === "http:");
+    } catch {
+      return false;
+    }
+  }),
+  apiKey: external_exports.string().trim(),
+  model: external_exports.string().trim().min(1),
+  protocol: external_exports.enum(["responses", "chat-completions"])
+});
 var translateSettings = (0, import_plugin.defineSettings)({
   id: "translate",
   scope: "host",
@@ -48560,6 +48653,7 @@ var translateSettings = (0, import_plugin.defineSettings)({
     endpointProtocol: external_exports.enum(["responses", "chat-completions"]).default("responses"),
     /** Opt in to Fast processing. Unset leaves the endpoint's default tier intact. */
     endpointFastMode: external_exports.boolean().optional(),
+    fallbackEndpoints: external_exports.array(fallbackEndpoint).max(MAX_FALLBACK_ENDPOINTS).optional(),
     /**
      * Reasoning effort sent with each translation request (OpenAI-compatible).
      * "default" omits the parameter; "none" sends reasoning_effort "none" to
@@ -49034,6 +49128,10 @@ function createTranslator(deps) {
   const cache = legacyAwareStore(deps.cacheStore ?? createMemoryTranslationCacheStore());
   const inflight = deps.inflight ?? createTranslationInflightRegistry();
   const upstream = upstreamGateFor(deps);
+  function scopedSettings(values, key) {
+    if (!values.fallbackEndpoints?.length || deps.allowFallback?.(key)) return values;
+    return { ...values, fallbackEndpoints: void 0 };
+  }
   const backendCache = /* @__PURE__ */ new Map();
   async function backendFor(scopeKey) {
     if (scopeKey === void 0 || deps.backendFactory === void 0) return void 0;
@@ -49047,7 +49145,7 @@ function createTranslator(deps) {
   async function prepareCacheLookup(text, direction, contextKey) {
     if (text.trim().length === 0) return { trivial: text };
     const doneConfig = step4.start("lookup.config");
-    const values = await deps.loadConfig().finally(doneConfig);
+    const values = scopedSettings(await deps.loadConfig().finally(doneConfig), contextKey);
     const pair = resolveLanguagePair(values, direction);
     if (direction === "user-to-agent" && isUntranslatableForPair(text, pair)) {
       return { trivial: text };
@@ -49070,7 +49168,8 @@ function createTranslator(deps) {
           endpoint: values.endpointBaseUrl,
           model: values.endpointModel,
           protocol: values.endpointProtocol,
-          effort: values.translationReasoningEffort
+          effort: values.translationReasoningEffort,
+          route: routeDigest(values)
         })
       );
     }
@@ -49080,6 +49179,7 @@ function createTranslator(deps) {
       direction,
       pair,
       systemPrompt,
+      route: routeDigest(values),
       endpointBaseUrl: values.endpointBaseUrl,
       endpointModel: values.endpointModel,
       endpointProtocol: values.endpointProtocol,
@@ -49107,7 +49207,7 @@ function createTranslator(deps) {
     }
     const promptCacheKey = scopeKey === void 0 ? void 0 : resolveSessionPromptCacheKey(scopeKey);
     if (scopeKey !== void 0) await backendFor(scopeKey);
-    const client = createLlmClient(
+    const client = createTranslationClient(
       {
         baseUrl: values.endpointBaseUrl,
         apiKey: values.endpointApiKey,
@@ -49122,6 +49222,7 @@ function createTranslator(deps) {
         // prefix, so they send no key.
         ...promptCacheKey !== void 0 ? { promptCacheKey } : {}
       },
+      values.fallbackEndpoints,
       { fetchFn: deps.fetchFn }
     );
     const systemContent = snapshot !== void 0 && snapshot.memory.length > 0 ? `${systemPrompt}
@@ -49218,7 +49319,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
               signal: sessionSignal,
               onDelta
             };
-            if (backend === void 0) return completeStreamFirst(request.client, [...request.messages], onDelta, { signal: sessionSignal });
+            if (backend === void 0 || backend.kind === "http") return completeStreamFirst(request.client, [...request.messages], onDelta, { signal: sessionSignal });
             try {
               return await backend.stream(request);
             } catch (error51) {
@@ -49253,7 +49354,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
               return completeWithHiddenBackend(promptBackend, request, prepared.timeoutMs);
             }
             const backend = await backendFor(prepared.recordContext?.scopeKey);
-            if (backend === void 0) return request.client.complete([...request.messages], { signal: request.signal });
+            if (backend === void 0 || backend.kind === "http") return request.client.complete([...request.messages], { signal: request.signal });
             try {
               return await backend.complete(request);
             } catch {
@@ -49366,7 +49467,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
       return cache.get(lookup.key);
     },
     async rememberPromptDisplay(fragments, options) {
-      const values = await deps.loadConfig();
+      const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
       const scope = promptDisplayScope(values, options?.contextKey);
       const prose = fragments.filter((fragment) => !isSerializedAttachment(fragment.original));
       const variants = prose.length === fragments.length ? [fragments] : [fragments, prose];
@@ -49383,7 +49484,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
       }
     },
     async restorePromptDisplay(text, options) {
-      const values = await deps.loadConfig();
+      const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
       const scope = promptDisplayScope(values, options?.contextKey);
       const own = cache.get(promptDisplayKey(values, text, scope));
       if (own !== void 0 || scope === void 0) return own;
@@ -49579,6 +49680,7 @@ function cacheKey(input) {
     direction: input.direction,
     source: input.pair.source,
     target: input.pair.target,
+    route: input.route,
     baseUrl: digest(input.endpointBaseUrl),
     model: digest(input.endpointModel),
     protocol: input.endpointProtocol,
@@ -49587,6 +49689,11 @@ function cacheKey(input) {
     ...input.scopeKey !== void 0 ? { scope: input.scopeKey } : {},
     text: digest(input.text)
   });
+}
+function routeDigest(values) {
+  const backups = values.fallbackEndpoints;
+  if (!backups?.length) return void 0;
+  return digest(JSON.stringify(backups.map(({ baseUrl, model, protocol }) => [baseUrl, model, protocol])));
 }
 function digest(value) {
   return (0, import_node_crypto3.createHash)("sha256").update(value, "utf8").digest("hex");
@@ -49598,6 +49705,7 @@ function promptDisplayKey(values, text, scopeKey) {
     direction: "user-to-agent",
     pair,
     systemPrompt: resolveTranslationSystemPrompt(values, pair),
+    route: routeDigest(values),
     endpointBaseUrl: values.endpointBaseUrl,
     endpointModel: values.endpointModel,
     endpointProtocol: values.endpointProtocol,

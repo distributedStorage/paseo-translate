@@ -1,4 +1,5 @@
-import { completeStreamFirst, createLlmClient, type ChatMessage } from "./llm-client";
+import { createTranslationClient } from "./translation-fallback";
+import { completeStreamFirst, type ChatMessage } from "./llm-client";
 import { createStepTracer } from "./memory-probe";
 
 /**
@@ -31,6 +32,7 @@ export interface TranslationContextSnapshot {
 export interface TranslationContextManagerDeps {
   loadConfig(): Promise<TranslateSettingsValues>;
   fetchFn?: typeof fetch;
+  allowFallback?: (key: string) => boolean;
   /**
    * Persistence for compacted terminology memories (keyed by scope), so a
    * daemon restart keeps the established conventions. The translation cache
@@ -193,7 +195,7 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
   async function compact(scopeKey: string, state: ScopeState, values: TranslateSettingsValues) {
     state.compacting = true;
     try {
-      const client = createLlmClient(
+      const client = createTranslationClient(
         {
           baseUrl: values.endpointBaseUrl,
           apiKey: values.endpointApiKey,
@@ -206,6 +208,7 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
             ? { promptCacheKey: deps.promptCacheKeys.resolve(scopeKey).key }
             : {}),
         },
+        deps.allowFallback?.(scopeKey) ? values.fallbackEndpoints : undefined,
         { fetchFn: deps.fetchFn },
       );
       // Revision captured before the endpoint await: a record() landing

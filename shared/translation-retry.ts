@@ -7,6 +7,13 @@
  * path consults this module.
  */
 
+export const TRANSLATION_ROUTE_FAILED = "Translation endpoints unavailable";
+
+/** Stop this round, but allow a fresh attempt after reconnect or foregrounding. */
+export function routeExhausted(error: unknown): boolean {
+  return String(error).includes(TRANSLATION_ROUTE_FAILED);
+}
+
 /** Server stream-manager refusal when too many jobs are in flight. */
 export const TRANSLATION_BUSY_MESSAGE = "Translation is busy; try again in a moment";
 /** Prefix of the server refusal for oversized texts (never retryable). */

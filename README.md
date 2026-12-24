@@ -188,6 +188,20 @@ Then open the plugin's **Translate** settings screen in the app and configure:
 - **Endpoint protocol** — **Responses** (`/v1/responses`, the default; the
   current OpenAI API) or **Chat Completions** (`/v1/chat/completions`, the
   lowest common denominator). Switch if your gateway has no Responses route
+- **Fallback endpoints** (Translate Claude Code only) — add up to four trusted
+  services in priority order. Leave the list empty to use the primary alone.
+  Each entry needs its own base URL, model, protocol and credentials. For example,
+  choose Chat Completions for Gemini's OpenAI-compatible base URL
+  `https://generativelanguage.googleapis.com/v1beta/openai`. Use HTTPS except on
+  loopback. Keys are stored in the host's plugin settings like the primary key.
+  Enabling this can send the text, translation instructions and context to
+  another service and may incur charges.
+  On billing/quota errors, HTTP 408/429/5xx or connection failures, the plugin
+  tries the next service until one succeeds. An attempt reserves time for the
+  remaining endpoints. Cancellation, authentication failures and partial output
+  do not trigger a switch. If the list is exhausted, retry manually or after reconnecting.
+  This covers prompt and display translation and context compaction for known
+  Claude sessions. Notifications still use the primary endpoint.
 - **API Fast** (`endpointFastMode`) is off by default. Enable it for OpenAI or
   compatible endpoints that support `service_tier: "fast"`. The plugin sends
   that field on Responses and Chat Completions requests when enabled.

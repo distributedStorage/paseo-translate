@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createTranslationClient } from "./translation-fallback";
 import type { RpcInput } from "@getpaseo/plugin";
 import {
   completeStreamFirst,
   isTranslationCanceled,
-  createLlmClient,
   type ChatMessage,
   type LlmClient,
 } from "./llm-client";
@@ -107,6 +107,7 @@ export interface TranslatorDeps {
   sessionManager?: TranslationSessionManager;
   /** Optional provider-specific hidden session backend. HTTP remains the fallback. */
   backendFactory?: TranslationBackendFactory;
+  allowFallback?: (contextKey?: string) => boolean;
 }
 
 /** Per-call options for translate/translateStream. */
@@ -336,6 +337,11 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   const cache = legacyAwareStore(deps.cacheStore ?? createMemoryTranslationCacheStore());
   const inflight = deps.inflight ?? createTranslationInflightRegistry();
   const upstream = upstreamGateFor(deps);
+  function scopedSettings(values: TranslateSettingsValues, key?: string): TranslateSettingsValues {
+    if (!values.fallbackEndpoints?.length || deps.allowFallback?.(key)) return values;
+    return { ...values, fallbackEndpoints: undefined };
+  }
+
   const backendCache = new Map<string, Promise<TranslationBackend>>();
 
   async function backendFor(scopeKey: string | undefined): Promise<TranslationBackend | undefined> {
@@ -379,7 +385,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   ): Promise<CacheLookup> {
     if (text.trim().length === 0) return { trivial: text } as const;
     const doneConfig = step.start("lookup.config");
-    const values = await deps.loadConfig().finally(doneConfig);
+    const values = scopedSettings(await deps.loadConfig().finally(doneConfig), contextKey);
     const pair = resolveLanguagePair(values, direction);
     // Already in the agent's language: pass it through before the length cap,
     // which exists for the endpoint, not for the inner agent.
@@ -406,6 +412,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           model: values.endpointModel,
           protocol: values.endpointProtocol,
           effort: values.translationReasoningEffort,
+          route: routeDigest(values),
         }),
       );
     }
@@ -428,6 +435,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       direction,
       pair,
       systemPrompt,
+      route: routeDigest(values),
       endpointBaseUrl: values.endpointBaseUrl,
       endpointModel: values.endpointModel,
       endpointProtocol: values.endpointProtocol,
@@ -467,7 +475,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     }
     const promptCacheKey = scopeKey === undefined ? undefined : resolveSessionPromptCacheKey(scopeKey);
     if (scopeKey !== undefined) await backendFor(scopeKey);
-    const client = createLlmClient(
+    const client = createTranslationClient(
       {
         baseUrl: values.endpointBaseUrl,
         apiKey: values.endpointApiKey,
@@ -484,6 +492,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           ? { promptCacheKey }
           : {}),
       },
+      values.fallbackEndpoints,
       { fetchFn: deps.fetchFn },
     );
     const systemContent =
@@ -609,7 +618,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
               signal: sessionSignal,
               onDelta,
             };
-            if (backend === undefined) return completeStreamFirst(request.client, [...request.messages], onDelta, { signal: sessionSignal });
+            if (backend === undefined || backend.kind === "http") return completeStreamFirst(request.client, [...request.messages], onDelta, { signal: sessionSignal });
             try {
               return await backend.stream(request);
             } catch (error) {
@@ -659,7 +668,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
               return completeWithHiddenBackend(promptBackend, request, prepared.timeoutMs);
             }
             const backend = await backendFor(prepared.recordContext?.scopeKey);
-            if (backend === undefined) return request.client.complete([...request.messages], { signal: request.signal });
+            if (backend === undefined || backend.kind === "http") return request.client.complete([...request.messages], { signal: request.signal });
             try {
               return await backend.complete(request);
             } catch {
@@ -831,7 +840,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       return cache.get(lookup.key);
     },
     async rememberPromptDisplay(fragments, options) {
-      const values = await deps.loadConfig();
+      const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
       const scope = promptDisplayScope(values, options?.contextKey);
       // Live rows may omit attachment JSON that replayed rows retain.
       const prose = fragments.filter((fragment) => !isSerializedAttachment(fragment.original));
@@ -858,7 +867,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       }
     },
     async restorePromptDisplay(text, options) {
-      const values = await deps.loadConfig();
+      const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
       const scope = promptDisplayScope(values, options?.contextKey);
       const own = cache.get(promptDisplayKey(values, text, scope));
       if (own !== undefined || scope === undefined) return own;
@@ -1413,6 +1422,7 @@ interface CacheKeyInput {
   direction: TranslateDirection;
   pair: LanguagePair;
   systemPrompt: string;
+  route?: string;
   endpointBaseUrl: string;
   endpointModel: string;
   endpointProtocol: string;
@@ -1441,6 +1451,7 @@ function cacheKey(input: CacheKeyInput): string {
     direction: input.direction,
     source: input.pair.source,
     target: input.pair.target,
+    route: input.route,
     baseUrl: digest(input.endpointBaseUrl),
     model: digest(input.endpointModel),
     protocol: input.endpointProtocol,
@@ -1449,6 +1460,12 @@ function cacheKey(input: CacheKeyInput): string {
     ...(input.scopeKey !== undefined ? { scope: input.scopeKey } : {}),
     text: digest(input.text),
   });
+}
+
+function routeDigest(values: TranslateSettingsValues): string | undefined {
+  const backups = values.fallbackEndpoints;
+  if (!backups?.length) return undefined;
+  return digest(JSON.stringify(backups.map(({ baseUrl, model, protocol }) => [baseUrl, model, protocol])));
 }
 
 function digest(value: string): string {
@@ -1466,6 +1483,7 @@ function promptDisplayKey(
     direction: "user-to-agent",
     pair,
     systemPrompt: resolveTranslationSystemPrompt(values, pair),
+    route: routeDigest(values),
     endpointBaseUrl: values.endpointBaseUrl,
     endpointModel: values.endpointModel,
     endpointProtocol: values.endpointProtocol,
