@@ -33796,6 +33796,7 @@ function createTranslationInflightRegistry() {
         reject(new LlmRequestCanceledError());
         return;
       }
+      if (options?.recover) entry.recoveries?.add(options.recover);
       if (signal === void 0) entry.pinned = true;
       entry.waiters += 1;
       if (onProgress !== void 0) {
@@ -33807,6 +33808,7 @@ function createTranslationInflightRegistry() {
         settled = true;
         if (onProgress !== void 0) entry.listeners.delete(onProgress);
         signal?.removeEventListener("abort", onAbort);
+        if (options?.recover) entry.recoveries?.delete(options.recover);
         entry.waiters -= 1;
       };
       const onAbort = () => {
@@ -33846,6 +33848,7 @@ function createTranslationInflightRegistry() {
       if (options?.signal?.aborted === true) return Promise.reject(new LlmRequestCanceledError());
       const controller = new AbortController();
       const entry = {
+        recoveries: options?.display ? /* @__PURE__ */ new Set() : void 0,
         partial: "",
         listeners: /* @__PURE__ */ new Set(),
         done: Promise.resolve(""),
@@ -33862,7 +33865,11 @@ function createTranslationInflightRegistry() {
           for (const listener of entry.listeners) safeNotify(listener, text);
           done();
         }
-      }))().finally(() => {
+      }))().catch((error51) => {
+        const recover = entry.recoveries?.values().next().value;
+        if (!recover || controller.signal.aborted) throw error51;
+        return recover();
+      }).finally(() => {
         if (entries.get(key) === entry) entries.delete(key);
       });
       entry.done.catch(() => void 0);
@@ -48599,6 +48606,8 @@ var translateSettings = (0, import_plugin.defineSettings)({
     /** Optional Codex CLI executable path for the direct provider (Windows .cmd escape hatch). */
     codexExecutablePath: external_exports.string().trim().default(""),
     translatePrompts: external_exports.boolean().default(true),
+    /** Set false to use the HTTP endpoint directly for Claude translations. */
+    useClaudeHiddenTranslation: external_exports.boolean().optional(),
     translateResponses: external_exports.boolean().default(true),
     /** Translate provider notification previews on the daemon, independently of timeline display. */
     translateNotifications: external_exports.boolean().default(false),
@@ -48835,6 +48844,44 @@ function createMemoryTranslationCacheStore(options) {
     },
     stats: () => index.stats()
   };
+}
+
+// server/with-timeout.ts
+async function withTimeout(promise2, timeoutMs, message) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise2,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// server/translation-backend.ts
+async function completeWithHiddenBackend(backend, request, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  async function attempt(ms2, run) {
+    if (request.signal.aborted) throw new LlmRequestCanceledError();
+    if (ms2 <= 0) throw new Error("Translation timed out");
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    request.signal.addEventListener("abort", abort, { once: true });
+    try {
+      return await withTimeout(run(controller.signal), ms2, "Translation timed out");
+    } finally {
+      request.signal.removeEventListener("abort", abort);
+      controller.abort();
+    }
+  }
+  try {
+    return await attempt(Math.ceil(timeoutMs * 2 / 3), (signal) => backend.complete({ ...request, signal }));
+  } catch {
+    return attempt(deadline - Date.now(), (signal) => request.client.complete(request.messages, { signal }));
+  }
 }
 
 // server/prompt-text.ts
@@ -49187,7 +49234,8 @@ ${snapshot.memory}` : prepared.systemPrompt;
       return translated;
     };
   }
-  function completeProducer(prepared, source, direction, priority = false) {
+  function completeProducer(prepared, source, direction, route) {
+    const { priority, promptBackend, httpAlreadyFailed } = route;
     return async ({ signal }) => {
       const done = step4.start("endpoint.complete", `chars=${prepared.requestContent.length}`);
       const translated = await runInTranslationSession(
@@ -49195,12 +49243,16 @@ ${snapshot.memory}` : prepared.systemPrompt;
         "prompt",
         (sessionSignal) => upstream.run(
           async () => {
-            const backend = await backendFor(prepared.recordContext?.scopeKey);
             const request = {
               client: prepared.client,
               messages: requestMessagesAtExecution(prepared),
               signal: sessionSignal
             };
+            if (prepared.recordContext && promptBackend) {
+              if (httpAlreadyFailed) return promptBackend.complete(request);
+              return completeWithHiddenBackend(promptBackend, request, prepared.timeoutMs);
+            }
+            const backend = await backendFor(prepared.recordContext?.scopeKey);
             if (backend === void 0) return request.client.complete([...request.messages], { signal: request.signal });
             try {
               return await backend.complete(request);
@@ -49344,15 +49396,27 @@ ${snapshot.memory}` : prepared.systemPrompt;
         if (direction === "user-to-agent") rememberOriginalFragment(cache, prepared.cached, text);
         return prepared.cached;
       }
+      const promptBackend = direction === "user-to-agent" && prepared.recordContext ? options?.promptBackend : void 0;
       if (inflight.has(prepared.key)) {
         const joined = await joinBounded(
-          (signal) => inflight.join(prepared.key, { signal }),
+          (signal) => inflight.join(prepared.key, {
+            signal,
+            // A display job may have started HTTP before this prompt. Keep
+            // one shared result even if that request fails, without retrying HTTP.
+            recover: promptBackend && (() => completeProducer(prepared, text, direction, {
+              priority: true,
+              promptBackend,
+              httpAlreadyFailed: true
+            })({ signal }))
+          }),
           prepared.timeoutMs,
           options?.signal
         );
         if (joined !== void 0) return joined;
       }
-      return joinOrStart(prepared, completeProducer(prepared, text, direction, options?.priority === true), {
+      const produce = completeProducer(prepared, text, direction, { priority: options?.priority, promptBackend });
+      return joinOrStart(prepared, produce, {
+        display: !options?.priority && !promptBackend,
         signal: options?.signal
       });
     },
@@ -49364,6 +49428,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
         return prepared.cached;
       }
       return joinOrStart(prepared, streamProducer(prepared, text, direction, options?.priority === true), {
+        display: true,
         onProgress: deltaForwarder(onDelta),
         signal: options?.signal
       });
@@ -49933,23 +49998,6 @@ function supportsVersion(version2, minimum) {
 // server/claude-feature-options.ts
 var import_promises14 = require("node:fs/promises");
 var import_node_path4 = require("node:path");
-
-// server/with-timeout.ts
-async function withTimeout(promise2, timeoutMs, message) {
-  let timer;
-  try {
-    return await Promise.race([
-      promise2,
-      new Promise((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-      })
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// server/claude-feature-options.ts
 var SETTINGS_TIMEOUT_MS = 2500;
 var CLAUDE_FEATURE_KEYS = ["fast_mode", "ultracode"];
 var INHERITED_OPTIONS = "translateClaudeInheritedOptions";
@@ -52414,56 +52462,64 @@ function createEmitPacer(options = {}) {
 }
 
 // server/claude-translation-backend.ts
-function createClaudeHiddenTranslationBackendFactory(options) {
-  return {
-    create(sessionKey) {
-      let query = null;
-      let closed = false;
-      async function run(request) {
-        if (closed) throw new Error("Claude translation session is closed");
-        const prompt = toUserMessage(request.messages);
-        let sent = false;
-        const input = {
-          [Symbol.asyncIterator]: async function* () {
-            if (!sent) {
-              sent = true;
-              yield prompt;
-            }
-          }
-        };
-        query = options.queryFactory({ prompt: input, options: options.optionsFactory(sessionKey, request.signal) });
-        let text = "";
-        try {
-          for await (const message of query) {
-            if (isUnsafeMessage(message)) throw new Error("Claude translation session emitted a tool or permission event");
-            const delta = messageText(message);
-            if (delta.length > 0) {
-              text += delta;
-              request.onDelta?.(delta);
-            }
-            if (message.type === "result") {
-              const subtype = message.subtype;
-              if (typeof subtype === "string" && subtype !== "success") throw new Error(`Claude translation session failed: ${subtype}`);
-              break;
-            }
-          }
-        } catch (error51) {
-          query = null;
-          throw error51;
+function createClaudeHiddenTranslationBackend(options) {
+  const lifetime = new AbortController();
+  async function run(request) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (request.signal.aborted || lifetime.signal.aborted) throw new Error("Claude translation canceled");
+    request.signal.addEventListener("abort", abort, { once: true });
+    lifetime.signal.addEventListener("abort", abort, { once: true });
+    let query;
+    try {
+      const base = options.optionsFactory();
+      query = options.queryFactory({
+        prompt: { async *[Symbol.asyncIterator]() {
+          yield toUserMessage(request.messages);
+        } },
+        options: {
+          ...base,
+          systemPrompt: request.messages.find((message) => message.role === "system")?.content,
+          abortController: controller,
+          persistSession: false,
+          maxTurns: 1,
+          tools: [],
+          skills: [],
+          strictMcpConfig: true,
+          settingSources: ["user"],
+          settings: { ...typeof base.settings === "object" ? base.settings : {}, disableAllHooks: true },
+          permissionMode: "dontAsk"
         }
-        if (text.trim().length === 0) throw new Error("Claude translation session returned no text");
-        return text.trim();
+      });
+      let text = "";
+      for await (const message of query) {
+        if (controller.signal.aborted) throw new Error("Claude translation canceled");
+        if (isUnsafeMessage(message)) throw new Error("Claude translation session emitted a tool or permission event");
+        if (message.type === "result") {
+          if (message.subtype !== "success" || message.is_error) throw new Error("Claude translation failed");
+          const translated = (message.result || text).trim();
+          if (!translated) throw new Error("Claude translation returned no text");
+          if (!text) request.onDelta?.(translated);
+          return translated;
+        }
+        const delta = messageText(message);
+        if (delta) {
+          text += delta;
+          request.onDelta?.(delta);
+        }
       }
-      return {
-        kind: "claude",
-        complete: run,
-        stream: run,
-        close: async () => {
-          closed = true;
-          await query?.interrupt();
-        }
-      };
+      throw new Error("Claude translation ended without a result");
+    } finally {
+      request.signal.removeEventListener("abort", abort);
+      lifetime.signal.removeEventListener("abort", abort);
+      query?.close?.();
     }
+  }
+  return {
+    kind: "claude",
+    complete: run,
+    stream: run,
+    close: async () => lifetime.abort()
   };
 }
 function isUnsafeMessage(message) {
@@ -52475,13 +52531,13 @@ function isUnsafeMessage(message) {
   );
 }
 function toUserMessage(messages) {
-  const text = messages.map((message) => `${message.role}:
+  const text = messages.filter((message) => message.role !== "system").map((message) => `${message.role}:
 ${message.content}`).join("\n\n");
   return { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "translation" };
 }
 function messageText(message) {
   const value = message;
-  if (value.type === "result" && typeof value.result === "string") return value.result;
+  if (value.type !== "assistant") return "";
   const content = value.message?.content;
   if (!Array.isArray(content)) return "";
   return content.filter(
@@ -52546,38 +52602,7 @@ function createTranslateClaudeProvider(deps) {
   const forkClaudeSession = deps.forkSession ?? ((id2, options) => forkSession.forkSession(id2, options));
   const listeners = /* @__PURE__ */ new Set();
   const sessions = /* @__PURE__ */ new Map();
-  const hiddenBackends = /* @__PURE__ */ new Map();
-  const hiddenBackendFactory = createClaudeHiddenTranslationBackendFactory({
-    queryFactory: (params) => queryFactory(params),
-    optionsFactory: (sessionKey, signal) => {
-      const session = sessions.get(sessionKey);
-      if (session === void 0) throw new Error("Claude translation session is not open");
-      const values = session.config;
-      const providerOptions = resolveProviderOptions(session.config);
-      const options = {
-        cwd: values.cwd,
-        env: { ...process.env, ...omitTranslationBridgeEnv(values.env) },
-        abortController: abortControllerFor(signal),
-        includePartialMessages: true,
-        persistSession: false,
-        settingSources: ["user", "project", "local"],
-        systemPrompt: { type: "preset", preset: "claude_code" },
-        allowDangerouslySkipPermissions: true,
-        permissionMode: "dontAsk",
-        ...session.desiredModel !== null ? { model: session.desiredModel } : {},
-        ...providerOptions.spread,
-        ...Object.keys(providerOptions.settings).length > 0 ? { settings: providerOptions.settings } : {}
-      };
-      return options;
-    }
-  });
-  const translator = createTranslator({ ...deps, backendFactory: {
-    create: async (sessionKey) => {
-      const backend = await hiddenBackendFactory.create(sessionKey);
-      hiddenBackends.set(sessionKey, backend);
-      return backend;
-    }
-  } });
+  const translator = createTranslator({ ...deps, backendFactory: void 0 });
   const unregisterForks = /* @__PURE__ */ new Map();
   const versionCache = /* @__PURE__ */ new Map();
   const context = {
@@ -52600,7 +52625,6 @@ ${stderr}`)).catch(() => void 0);
     }),
     forkClaudeSession,
     forkCoordinator: deps.forkCoordinator,
-    hiddenBackends,
     cacheCoordinator: deps.cacheCoordinator,
     unregisterForks,
     loadValues: () => deps.loadConfig(),
@@ -52648,8 +52672,6 @@ ${stderr}`)).catch(() => void 0);
           for (const session of sessions.values()) {
             const close = async () => {
               unregisterForks.get(session.id)?.();
-              await hiddenBackends.get(session.id)?.close().catch(() => void 0);
-              hiddenBackends.delete(session.id);
               await teardownSession(session);
             };
             if (deps.forkCoordinator) await deps.forkCoordinator.exclusive(session.contextKey, close);
@@ -52711,8 +52733,6 @@ async function dispatch(input, context, capabilities) {
       context.unregisterForks.delete(input.sessionId);
       context.sessions.delete(input.sessionId);
       if (session !== void 0) {
-        await context.hiddenBackends.get(input.sessionId)?.close().catch(() => void 0);
-        context.hiddenBackends.delete(input.sessionId);
         await teardownSession(session);
       }
       context.emit({ type: "session.closed", sessionId: input.sessionId });
@@ -52982,6 +53002,20 @@ async function openSession(input, context, capabilities, signal) {
     id: input.sessionId,
     config: input.config,
     contextKey,
+    translationAbort: new AbortController(),
+    translationBackend: createClaudeHiddenTranslationBackend({
+      queryFactory: context.queryFactory,
+      optionsFactory: () => {
+        const { env, model } = resolveProviderOptions(session.config).settings;
+        return {
+          cwd: session.config.cwd,
+          env: { ...process.env, ...omitTranslationBridgeEnv(session.config.env) },
+          settings: { env, model },
+          ...session.desiredModel !== null ? { model: session.desiredModel } : {},
+          ...executable !== null ? { pathToClaudeCodeExecutable: executable } : {}
+        };
+      }
+    }),
     translatedSystemPrompt,
     desiredModel: input.config.model === "default" ? null : readConfigured(input.config.model),
     runtimeModel: null,
@@ -53481,13 +53515,13 @@ async function promptSession(input, context) {
       original = `/${prompt.name}${prompt.arguments.trim() ? ` ${prompt.arguments}` : ""}`;
       const values = await context.loadValues();
       const args = values.translatePrompts && prompt.arguments.trim() ? await context.translator.translate(prompt.arguments, "user-to-agent", {
-        contextKey: session.contextKey,
+        ...translationOptions(session, values),
         priority: true
       }) : prompt.arguments;
       blocks = [{ type: "text", text: `/${prompt.name}${args.trim() ? ` ${args}` : ""}` }];
     } else {
       original = rawPromptText(prompt.content);
-      blocks = await buildMessageBlocks(prompt.content, context, session.contextKey);
+      blocks = await buildMessageBlocks(prompt.content, context, session);
     }
     if (session.closed || session.active !== active) return;
     await ensureQuery(session, context, active);
@@ -53592,6 +53626,8 @@ async function interruptSession(session, context) {
   }
   context.cacheCoordinator?.invalidate(session.contextKey);
   session.cancellationEpoch += 1;
+  session.translationAbort.abort();
+  session.translationAbort = new AbortController();
   const active = session.active;
   const query = session.query;
   const sink = session.sink;
@@ -53679,7 +53715,7 @@ async function steerSession(input, context, session) {
   }
   let blocks;
   try {
-    blocks = await buildMessageBlocks(input.prompt.input.content, context, session.contextKey);
+    blocks = await buildMessageBlocks(input.prompt.input.content, context, session);
   } catch (error51) {
     context.emit({
       type: "session.prompt_result",
@@ -53737,9 +53773,17 @@ var IMAGE_MIME_TYPES = /* @__PURE__ */ new Set(["image/jpeg", "image/png", "imag
 function isImageMimeType(mimeType) {
   return IMAGE_MIME_TYPES.has(mimeType);
 }
-async function buildMessageBlocks(content, context, contextKey) {
+function translationOptions(session, values) {
+  return {
+    contextKey: session.contextKey,
+    promptBackend: values.useClaudeHiddenTranslation === false ? void 0 : session.translationBackend,
+    signal: session.translationAbort.signal
+  };
+}
+async function buildMessageBlocks(content, context, session) {
   const values = await context.loadValues();
-  const translate = values.translatePrompts ? (text) => context.translator.translate(text, "user-to-agent", { contextKey, priority: true }) : async (text) => text;
+  const options = translationOptions(session, values);
+  const translate = values.translatePrompts ? (text) => context.translator.translate(text, "user-to-agent", { ...options, priority: true }) : async (text) => text;
   const blocks = [];
   const displayFragments = [];
   let hasContent = false;
@@ -53772,7 +53816,7 @@ async function buildMessageBlocks(content, context, contextKey) {
     const [command] = blocks.splice(slashCommandIndex, 1);
     blocks.push(command);
   }
-  if (values.translatePrompts) await context.translator.rememberPromptDisplay(displayFragments, { contextKey });
+  if (values.translatePrompts) await context.translator.rememberPromptDisplay(displayFragments, { contextKey: session.contextKey });
   return blocks;
 }
 function ensureQuery(session, context, preparing) {
@@ -54524,7 +54568,7 @@ async function requestQuestionPermission(session, input, toolOptions, context) {
     if (values.translateResponses) {
       translatedQuestions = await translateQuestionsForDisplay(
         originalQuestions,
-        (text) => context.translator.translate(text, "agent-to-user", { contextKey: session.contextKey })
+        (text) => context.translator.translate(text, "agent-to-user", { contextKey: session.contextKey, signal: session.translationAbort.signal })
       );
     }
   } catch {
@@ -54561,7 +54605,7 @@ async function respondToPermission(session, permissionId, response, context) {
   } else if (pending.question) {
     const question = pending.question;
     result = await new Promise((resolve7) => {
-      void resolveQuestionAllow(question, response, resolve7, context, session.contextKey);
+      void resolveQuestionAllow(question, response, resolve7, context, session);
     });
   } else {
     result = { behavior: "allow", updatedInput: response.updatedInput, updatedPermissions: response.updatedPermissions };
@@ -54582,10 +54626,11 @@ async function respondToPermission(session, permissionId, response, context) {
   pending.resolve(result);
   emit({ type: "session.permission_resolved", sessionId: session.id, permissionId });
 }
-async function resolveQuestionAllow(question, response, resolve7, context, contextKey) {
+async function resolveQuestionAllow(question, response, resolve7, context, session) {
   try {
     const values = await context.loadValues();
-    const translate = values.translatePrompts ? (text) => context.translator.translate(text, "user-to-agent", { contextKey, priority: true }) : async (text) => text;
+    const options = translationOptions(session, values);
+    const translate = values.translatePrompts ? (text) => context.translator.translate(text, "user-to-agent", { ...options, priority: true }) : async (text) => text;
     const answers = await resolveQuestionAnswers(
       question.translatedQuestions,
       Array.isArray(question.requestInput.questions) ? question.requestInput.questions : [],
@@ -55297,6 +55342,8 @@ function noteRewindAnchor(session, message, emit) {
 async function teardownSession(session) {
   if (session.closed) return;
   session.closed = true;
+  session.translationAbort.abort();
+  await session.translationBackend.close().catch(() => void 0);
   session.cacheUnregister?.();
   session.cancellationEpoch += 1;
   session.sink.close();
@@ -55311,12 +55358,6 @@ async function teardownSession(session) {
 }
 function describe3(error51) {
   return error51 instanceof Error ? error51.message : String(error51);
-}
-function abortControllerFor(signal) {
-  const controller = new AbortController();
-  if (signal.aborted) controller.abort();
-  else signal.addEventListener("abort", () => controller.abort(), { once: true });
-  return controller;
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {

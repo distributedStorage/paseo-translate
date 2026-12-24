@@ -1,4 +1,5 @@
-import { completeStreamFirst, type ChatMessage, type LlmClient } from "./llm-client";
+import { completeStreamFirst, LlmRequestCanceledError, type ChatMessage, type LlmClient } from "./llm-client";
+import { withTimeout } from "./with-timeout";
 
 export interface TranslationBackendRequest {
   messages: readonly ChatMessage[];
@@ -27,4 +28,32 @@ export function createHttpTranslationBackend(): TranslationBackend {
       completeStreamFirst(client, [...messages], onDelta ?? (() => undefined), { signal }),
     close: async () => undefined,
   };
+}
+
+/** Reserve a third of the prompt deadline for HTTP if the hidden query stalls. */
+export async function completeWithHiddenBackend(
+  backend: TranslationBackend,
+  request: TranslationBackendRequest,
+  timeoutMs: number,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  async function attempt(ms: number, run: (signal: AbortSignal) => Promise<string>) {
+    if (request.signal.aborted) throw new LlmRequestCanceledError();
+    if (ms <= 0) throw new Error("Translation timed out");
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    request.signal.addEventListener("abort", abort, { once: true });
+    try {
+      return await withTimeout(run(controller.signal), ms, "Translation timed out");
+    } finally {
+      request.signal.removeEventListener("abort", abort);
+      controller.abort();
+    }
+  }
+
+  try {
+    return await attempt(Math.ceil(timeoutMs * 2 / 3), (signal) => backend.complete({ ...request, signal }));
+  } catch {
+    return attempt(deadline - Date.now(), (signal) => request.client.complete(request.messages, { signal }));
+  }
 }

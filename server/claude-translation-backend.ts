@@ -1,63 +1,70 @@
 import type { SDKMessage, SDKUserMessage, Options } from "@anthropic-ai/claude-agent-sdk";
-import type { TranslationBackend, TranslationBackendFactory, TranslationBackendRequest } from "./translation-backend";
+import type { TranslationBackend, TranslationBackendRequest } from "./translation-backend";
 
-export interface ClaudeHiddenSessionFactoryOptions {
+interface ClaudeQuery extends AsyncIterable<SDKMessage> {
+  close?(): void;
+}
+
+/** Each request runs in a tool-free query owned by one open provider session. */
+export function createClaudeHiddenTranslationBackend(options: {
   queryFactory(params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): ClaudeQuery;
-  optionsFactory(sessionKey: string, signal: AbortSignal): Options;
-}
+  optionsFactory(): Options;
+}): TranslationBackend {
+  const lifetime = new AbortController();
 
-export interface ClaudeQuery {
-  interrupt(): Promise<unknown>;
-  [Symbol.asyncIterator](): AsyncIterator<SDKMessage>;
-}
-
-/** Creates a real Claude SDK query per translation session, isolated from the root query. */
-export function createClaudeHiddenTranslationBackendFactory(
-  options: ClaudeHiddenSessionFactoryOptions,
-): TranslationBackendFactory {
-  return {
-    create(sessionKey) {
-      let query: ClaudeQuery | null = null;
-      let closed = false;
-      async function run(request: TranslationBackendRequest): Promise<string> {
-        if (closed) throw new Error("Claude translation session is closed");
-        const prompt = toUserMessage(request.messages);
-        let sent = false;
-        const input: AsyncIterable<SDKUserMessage> = {
-          [Symbol.asyncIterator]: async function* () {
-            if (!sent) { sent = true; yield prompt; }
-          },
-        };
-        query = options.queryFactory({ prompt: input, options: options.optionsFactory(sessionKey, request.signal) });
-        let text = "";
-        try {
-        for await (const message of query) {
-          if (isUnsafeMessage(message)) throw new Error("Claude translation session emitted a tool or permission event");
-          const delta = messageText(message);
-          if (delta.length > 0) { text += delta; request.onDelta?.(delta); }
-          if (message.type === "result") {
-            const subtype = (message as unknown as { subtype?: unknown }).subtype;
-            if (typeof subtype === "string" && subtype !== "success") throw new Error(`Claude translation session failed: ${subtype}`);
-            break;
-          }
-        }
-        } catch (error) {
-          query = null;
-          throw error;
-        }
-        if (text.trim().length === 0) throw new Error("Claude translation session returned no text");
-        return text.trim();
-      }
-      return {
-        kind: "claude",
-        complete: run,
-        stream: run,
-        close: async () => {
-          closed = true;
-          await query?.interrupt();
+  async function run(request: TranslationBackendRequest): Promise<string> {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (request.signal.aborted || lifetime.signal.aborted) throw new Error("Claude translation canceled");
+    request.signal.addEventListener("abort", abort, { once: true });
+    lifetime.signal.addEventListener("abort", abort, { once: true });
+    let query: ClaudeQuery | undefined;
+    try {
+      const base = options.optionsFactory();
+      query = options.queryFactory({
+        prompt: { async *[Symbol.asyncIterator]() { yield toUserMessage(request.messages); } },
+        options: {
+          ...base,
+          systemPrompt: request.messages.find((message) => message.role === "system")?.content,
+          abortController: controller,
+          persistSession: false,
+          maxTurns: 1,
+          tools: [],
+          skills: [],
+          strictMcpConfig: true,
+          settingSources: ["user"],
+          settings: { ...(typeof base.settings === "object" ? base.settings : {}), disableAllHooks: true },
+          permissionMode: "dontAsk",
         },
-      };
-    },
+      });
+      let text = "";
+      for await (const message of query) {
+        if (controller.signal.aborted) throw new Error("Claude translation canceled");
+        if (isUnsafeMessage(message)) throw new Error("Claude translation session emitted a tool or permission event");
+        if (message.type === "result") {
+          if (message.subtype !== "success" || message.is_error) throw new Error("Claude translation failed");
+          // The SDK normally repeats the assistant text in its terminal result.
+          const translated = (message.result || text).trim();
+          if (!translated) throw new Error("Claude translation returned no text");
+          if (!text) request.onDelta?.(translated);
+          return translated;
+        }
+        const delta = messageText(message);
+        if (delta) { text += delta; request.onDelta?.(delta); }
+      }
+      throw new Error("Claude translation ended without a result");
+    } finally {
+      request.signal.removeEventListener("abort", abort);
+      lifetime.signal.removeEventListener("abort", abort);
+      query?.close?.();
+    }
+  }
+
+  return {
+    kind: "claude",
+    complete: run,
+    stream: run,
+    close: async () => lifetime.abort(),
   };
 }
 
@@ -71,13 +78,14 @@ function isUnsafeMessage(message: SDKMessage): boolean {
 }
 
 function toUserMessage(messages: readonly { role: string; content: string }[]): SDKUserMessage {
-  const text = messages.map((message) => `${message.role}:\n${message.content}`).join("\n\n");
+  const text = messages.filter((message) => message.role !== "system")
+    .map((message) => `${message.role}:\n${message.content}`).join("\n\n");
   return { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "translation" } as SDKUserMessage;
 }
 
 function messageText(message: SDKMessage): string {
   const value = message as unknown as { type?: string; result?: unknown; message?: { content?: unknown } };
-  if (value.type === "result" && typeof value.result === "string") return value.result;
+  if (value.type !== "assistant") return "";
   const content = value.message?.content;
   if (!Array.isArray(content)) return "";
   return content.filter((block): block is { type: "text"; text: string } =>
