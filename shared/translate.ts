@@ -140,7 +140,7 @@ export function googleLanguagePair(pair: LanguagePair): LanguagePair | undefined
   return source && target && source.toLowerCase() !== target.toLowerCase() ? { source, target } : undefined;
 }
 
-const fallbackEndpoint = z.object({
+export const fallbackEndpoint = z.object({
   name: z.string().trim().optional(),
   baseUrl: z.string().trim().url().refine((raw) => {
     try {
