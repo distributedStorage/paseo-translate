@@ -42,5 +42,6 @@ at Default where available.
 - Streaming timeouts reset on each chunk. With backups, the stream must signal
   completion. A single endpoint can still end at clean EOF. Partial streams
   are never combined or cached. A waiting prompt can restart once within budget.
-- Renaming, reordering or changing only trailing URL slashes preserves cached
-  results. Removing a service stops reuse of its translations.
+- Renaming and reordering preserve cached results. New entries ignore trailing
+  URL slashes. Older entries migrate when read with their original URLs.
+  Removing a service stops reuse of its translations.
