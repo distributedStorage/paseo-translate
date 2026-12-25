@@ -631,6 +631,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
                     key={rank}
                     accessibilityRole="button"
                     accessibilityLabel={t("moveToRank", { n: rank + 1 })}
+                    aria-pressed={index === rank}
                     accessibilityState={{ selected: index === rank }}
                     disabled={settings.saving}
                     onPress={() => move(rank)}

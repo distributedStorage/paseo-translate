@@ -49935,8 +49935,18 @@ ${snapshot.memory}` : prepared.systemPrompt;
         if (!raw) return void 0;
         try {
           const { providers, display } = JSON.parse(raw);
-          const enabled = values.fallbackEndpoints.flatMap((e) => [backupPrefix(e), rawBackupPrefix(e)]);
-          if (typeof display === "string" && Array.isArray(providers) && providers.every((p) => enabled.includes(p))) return display;
+          if (typeof display !== "string" || !Array.isArray(providers)) return void 0;
+          const enabled = /* @__PURE__ */ new Map();
+          for (const endpoint of values.fallbackEndpoints) {
+            const prefix = backupPrefix(endpoint);
+            enabled.set(prefix, prefix);
+            enabled.set(rawBackupPrefix(endpoint), prefix);
+          }
+          if (!providers.every((p) => enabled.has(p))) return void 0;
+          if (providers.some((p) => enabled.get(p) !== p)) {
+            cache.set("routed:" + key, JSON.stringify({ providers: providers.map((p) => enabled.get(p)), display }));
+          }
+          return display;
         } catch {
         }
         return void 0;

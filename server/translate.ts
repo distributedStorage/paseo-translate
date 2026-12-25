@@ -967,8 +967,19 @@ export function createTranslator(deps: TranslatorDeps): Translator {
         if (!raw) return undefined;
         try {
           const { providers, display } = JSON.parse(raw);
-          const enabled = values.fallbackEndpoints.flatMap(e => [backupPrefix(e), rawBackupPrefix(e)]);
-          if (typeof display === "string" && Array.isArray(providers) && providers.every(p => enabled.includes(p))) return display;
+          if (typeof display !== "string" || !Array.isArray(providers)) return undefined;
+          // Old routed displays embed the original backup URL hash in their value.
+          const enabled = new Map<string, string>();
+          for (const endpoint of values.fallbackEndpoints) {
+            const prefix = backupPrefix(endpoint);
+            enabled.set(prefix, prefix);
+            enabled.set(rawBackupPrefix(endpoint), prefix);
+          }
+          if (!providers.every(p => enabled.has(p))) return undefined;
+          if (providers.some(p => enabled.get(p) !== p)) {
+            cache.set("routed:" + key, JSON.stringify({ providers: providers.map(p => enabled.get(p)), display }));
+          }
+          return display;
         } catch { /* Damaged cache entries are misses. */ }
         return undefined;
       };
