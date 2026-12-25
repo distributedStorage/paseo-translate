@@ -69,6 +69,22 @@ describe("agent translation order", () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
+  it("never sends a summary to a service removed during a failed compaction request", async () => {
+    let now = 1000;
+    const values = { ...settings(), translationContextIdleMinutes: 1, translationContextMaxChars: 5 };
+    const fetchFn = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+      values.fallbackEndpoints = [];
+      return new Response("", { status: 429 });
+    }).mockResolvedValueOnce(translated());
+    const context = createTranslationContextManager({
+      loadConfig: async () => values, fetchFn, now: () => now, sweepIntervalMs: 0,
+    });
+    context.record("session", "user-to-agent", "hello", "你好", "translate-codex");
+    now += 61_000;
+    await context.sweep();
+    expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([original + "/chat/completions"]);
+  });
+
   it.each([...TRANSLATE_PROVIDER_IDS, "native"])("uses the recorded %s owner for compaction", async provider => {
     let now = 500;
     const values = { ...settings(), translationContextIdleMinutes: 1, translationContextMaxChars: 5, primaryPosition: 1 };
