@@ -10,9 +10,10 @@ If the first service changes during migration, the plugin turns off native
 timeline translation. Review the new destination before re-enabling it.
 
 Incomplete entries stay editable and are skipped. Changing an address clears
-its key. If an old URL contains credentials, a query or a fragment, migration
-stops and leaves the old file intact. Correct the URL in the host’s private
-settings and reload the plugin. Re-enter the key after editing the address.
+its key. If an old URL has an invalid scheme, credentials, a query or a fragment,
+migration stops and leaves the file intact. Correct the URL on the daemon
+host in `$PASEO_HOME/plugin-settings/translate/translate.json`, then reload
+the plugin. Re-enter the key after editing the address.
 **Reset** removes all plugin settings.
 
 ## Test a translation

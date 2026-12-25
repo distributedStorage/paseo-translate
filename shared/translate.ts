@@ -166,7 +166,7 @@ const service = z.object({
   baseUrl: z.string().trim().url().refine(raw => {
     try {
       const url = new URL(raw);
-      return /^https?:\/\//i.test(raw) && !url.username && !url.password && !/[?#@\\]/.test(raw);
+      return /^https?:\/\//i.test(raw) && !url.username && !url.password && !/[?#\\]/.test(raw);
     } catch { return false; }
   }),
   apiKey: z.string().trim(),
@@ -233,7 +233,7 @@ export function migrateSettings(values: unknown, fromVersion: number) {
     if (endpointFastMode && endpointCapabilities(original).fast) original.fastMode = true;
     if (translationReasoningEffort) original.reasoningEffort = translationReasoningEffort;
     if (!savedEndpoint.safeParse(original).success) {
-      throw new Error("Repair endpointBaseUrl in plugin-settings/translate/translate.json on the daemon host. Use a base URL without credentials, query or fragment, then reload. Reset deletes all plugin settings.");
+      throw new Error("Repair endpointBaseUrl in plugin-settings/translate/translate.json on the daemon host. Use an HTTP or HTTPS base URL without credentials, query or fragment, then reload. Reset deletes all plugin settings.");
     }
     endpoints.splice(primaryPosition, 0, original);
   }

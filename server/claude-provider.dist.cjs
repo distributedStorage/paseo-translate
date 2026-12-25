@@ -48526,7 +48526,7 @@ var service = external_exports.object({
   baseUrl: external_exports.string().trim().url().refine((raw) => {
     try {
       const url2 = new URL(raw);
-      return /^https?:\/\//i.test(raw) && !url2.username && !url2.password && !/[?#@\\]/.test(raw);
+      return /^https?:\/\//i.test(raw) && !url2.username && !url2.password && !/[?#\\]/.test(raw);
     } catch {
       return false;
     }
@@ -48600,7 +48600,7 @@ function migrateSettings(values, fromVersion) {
     if (endpointFastMode && endpointCapabilities(original).fast) original.fastMode = true;
     if (translationReasoningEffort) original.reasoningEffort = translationReasoningEffort;
     if (!savedEndpoint.safeParse(original).success) {
-      throw new Error("Repair endpointBaseUrl in plugin-settings/translate/translate.json on the daemon host. Use a base URL without credentials, query or fragment, then reload. Reset deletes all plugin settings.");
+      throw new Error("Repair endpointBaseUrl in plugin-settings/translate/translate.json on the daemon host. Use an HTTP or HTTPS base URL without credentials, query or fragment, then reload. Reset deletes all plugin settings.");
     }
     endpoints.splice(primaryPosition, 0, original);
   }

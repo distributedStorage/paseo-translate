@@ -602,6 +602,13 @@ it("keeps a scheme-less v1 row repairable but never sends native text to the nex
   expect(empty.translateAllTimelines).toBe(false);
 });
 
+it("keeps an @ in a gateway path when migrating both service positions", () => {
+  const endpointBaseUrl = "https://demo.invalid/@team/v1";
+  const fallback = { baseUrl: endpointBaseUrl, apiKey: "", protocol: "responses", model: "backup" };
+  const migrated = migrateSettings({ endpointBaseUrl, endpointModel: "main", fallbackEndpoints: [fallback] }, 1);
+  expect(migrated.endpoints.map(e => e.baseUrl)).toEqual([endpointBaseUrl, endpointBaseUrl]);
+});
+
 it.each(["https://user:pass@demo.invalid/v1", "user:pass@demo.invalid", "https:/bad", "file:///tmp", "host?key=secret", "host#secret"])(
   "does not relax URL safety for an incomplete saved service (%s)", endpointBaseUrl => {
     for (const endpointModel of ["", "model"]) {
