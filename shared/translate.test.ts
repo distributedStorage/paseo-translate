@@ -604,6 +604,9 @@ it("keeps a scheme-less v1 row repairable but never sends native text to the nex
 
 it.each(["https://user:pass@demo.invalid/v1", "user:pass@demo.invalid", "https:/bad", "file:///tmp", "host?key=secret", "host#secret"])(
   "does not relax URL safety for an incomplete saved service (%s)", endpointBaseUrl => {
-    const migrated = migrateSettings({ endpointBaseUrl, endpointApiKey: "secret", endpointModel: "" }, 1);
-    expect(translateSettings.schema.safeParse(migrated).success).toBe(false);
+    for (const endpointModel of ["", "model"]) {
+      const migrate = () => migrateSettings({ endpointBaseUrl, endpointApiKey: "secret", endpointModel }, 1);
+      expect(migrate).toThrow("Repair endpointBaseUrl");
+      expect(migrate).not.toThrow(/secret|demo.invalid|user:pass/);
+    }
   });

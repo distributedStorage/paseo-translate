@@ -48599,6 +48599,9 @@ function migrateSettings(values, fromVersion) {
     };
     if (endpointFastMode && endpointCapabilities(original).fast) original.fastMode = true;
     if (translationReasoningEffort) original.reasoningEffort = translationReasoningEffort;
+    if (!savedEndpoint.safeParse(original).success) {
+      throw new Error("Repair endpointBaseUrl in plugin-settings/translate/translate.json on the daemon host. Use a base URL without credentials, query or fragment, then reload. Reset deletes all plugin settings.");
+    }
     endpoints.splice(primaryPosition, 0, original);
   }
   if (fallbackEndpoints.length && (!hasOriginal || primaryPosition > 0) && rest.translateAllTimelines) rest.translateAllTimelines = false;
@@ -49687,7 +49690,8 @@ function createTranslator(deps) {
       fetchFn: deps.fetchFn,
       currentSettings: async () => {
         const current = scopedSettings(await deps.loadConfig(), contextKey);
-        if (current.userLanguage !== values.userLanguage || current.agentLanguage !== values.agentLanguage || displayTranslationDirectionEnabled(values, direction) && !displayTranslationDirectionEnabled(current, direction)) {
+        const updatedPair = resolveLanguagePair(current, direction);
+        if (updatedPair.source !== pair.source || updatedPair.target !== pair.target || scopeKey && !current.translationContextEnabled || resolveTranslationSystemPrompt(current, pair) !== systemPrompt || displayTranslationDirectionEnabled(values, direction) && !displayTranslationDirectionEnabled(current, direction)) {
           return void 0;
         }
         return current;

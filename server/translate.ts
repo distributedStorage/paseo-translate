@@ -529,7 +529,10 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       fetchFn: deps.fetchFn,
       currentSettings: async () => {
         const current = scopedSettings(await deps.loadConfig(), contextKey);
-        if (current.userLanguage !== values.userLanguage || current.agentLanguage !== values.agentLanguage ||
+        const updatedPair = resolveLanguagePair(current, direction);
+        if (updatedPair.source !== pair.source || updatedPair.target !== pair.target ||
+            (scopeKey && !current.translationContextEnabled) ||
+            resolveTranslationSystemPrompt(current, pair) !== systemPrompt ||
             (displayTranslationDirectionEnabled(values, direction) && !displayTranslationDirectionEnabled(current, direction))) {
           return undefined;
         }

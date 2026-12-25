@@ -232,6 +232,9 @@ export function migrateSettings(values: unknown, fromVersion: number) {
       model: endpointModel, apiKey: endpointApiKey };
     if (endpointFastMode && endpointCapabilities(original).fast) original.fastMode = true;
     if (translationReasoningEffort) original.reasoningEffort = translationReasoningEffort;
+    if (!savedEndpoint.safeParse(original).success) {
+      throw new Error("Repair endpointBaseUrl in plugin-settings/translate/translate.json on the daemon host. Use a base URL without credentials, query or fragment, then reload. Reset deletes all plugin settings.");
+    }
     endpoints.splice(primaryPosition, 0, original);
   }
   // Never silently redirect opted-in native timelines to a different host.

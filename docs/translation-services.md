@@ -5,9 +5,15 @@ tab has its own credentials and model options. Select any service to edit,
 move or remove it. Keep at least one when translation is needed.
 
 Paseo converts existing settings to one ordered list on first use. Back up
-the private settings before upgrading if you may need to downgrade. If the
-first service changes during migration, review the native timeline switch
-before re-enabling it.
+the private settings before upgrading if you may need to downgrade.
+If the first service changes during migration, the plugin turns off native
+timeline translation. Review the new destination before re-enabling it.
+
+Incomplete entries stay editable and are skipped. Changing an address clears
+its key. If an old URL contains credentials, a query or a fragment, migration
+stops and leaves the old file intact. Correct the URL in the host’s private
+settings and reload the plugin. Re-enter the key after editing the address.
+**Reset** removes all plugin settings.
 
 ## Test a translation
 

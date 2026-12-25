@@ -115,3 +115,15 @@ it("does not resend a refused stream to an endpoint after it was removed", async
   await expect(tr.translateStream("Review", "agent-to-user", () => {})).resolves.toBe("translated");
   expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([extra, original].map(s => s + "/chat/completions"));
 });
+
+it.each([{ userLanguage: "fr" }, { agentLanguage: "de" }, { translateResponses: false }, { translationExtraRules: "Updated" }])(
+  "does not retry a pending translation after translation settings change %o", async change => {
+    let current = settings();
+    const fetchFn = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+      current = { ...current, ...change };
+      return new Response("", { status: 429 });
+    }).mockResolvedValueOnce(translated());
+    const tr = createTranslator({ loadConfig: async () => current, fetchFn, providerFor: () => "translate-claude" });
+    await expect(tr.translate("First attempt", "agent-to-user")).rejects.toThrow("settings changed");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
