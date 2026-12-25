@@ -7,6 +7,13 @@
  * path consults this module.
  */
 
+export const TRANSLATION_ROUTE_FAILED = "Translation endpoints unavailable";
+
+/** Stop this round, but allow a fresh attempt after reconnect or foregrounding. */
+export function routeExhausted(error: unknown): boolean {
+  return String(error).includes(TRANSLATION_ROUTE_FAILED);
+}
+
 /** Server stream-manager refusal when too many jobs are in flight. */
 export const TRANSLATION_BUSY_MESSAGE = "Translation is busy; try again in a moment";
 /** Prefix of the server refusal for oversized texts (never retryable). */
@@ -19,6 +26,7 @@ export const TRANSLATION_LIMIT_REFUSAL_PREFIX = "Refusing to translate";
 const NOT_CONFIGURED_MARKERS = [
   "Translate plugin settings are invalid",
   "Translate plugin is not configured",
+  "No translation service configured",
   "Invalid translation endpoint URL",
 ] as const;
 
@@ -54,8 +62,12 @@ export function isPermanentTranslationHttpRefusal(error: unknown): boolean {
  */
 export function classifyTranslationError(error: unknown): TranslationErrorKind {
   const message = error instanceof Error ? error.message : String(error);
+  // The display chain stops immediately on this marker. A 402 inside it
+  // describes the last service, not a permanent rejection of the whole route.
+  if (routeExhausted(message)) return "retryable";
   if (message.includes(TRANSLATION_BUSY_MESSAGE)) return "busy";
   if (
+    message.includes("Invalid translation response:") ||
     message.startsWith(TRANSLATION_LIMIT_REFUSAL_PREFIX) ||
     NOT_CONFIGURED_MARKERS.some((marker) => message.includes(marker)) ||
     isPermanentTranslationHttpRefusal(error)
