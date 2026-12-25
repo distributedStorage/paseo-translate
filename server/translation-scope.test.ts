@@ -9,8 +9,10 @@ const extra = "https://extra.example/v1";
 
 function settings() {
   return translateSettings.schema.parse({
-    endpointBaseUrl: original, endpointProtocol: "chat-completions", endpointModel: "base",
-    fallbackEndpoints: [{ baseUrl: extra, apiKey: "extra-key", model: "other", protocol: "chat-completions" }],
+    endpoints: [
+      { baseUrl: original, apiKey: "", model: "base", protocol: "chat-completions" },
+      { baseUrl: extra, apiKey: "extra-key", model: "other", protocol: "chat-completions" },
+    ],
     userLanguage: "zh-CN", agentLanguage: "en", translationContextEnabled: true,
   });
 }
@@ -35,7 +37,7 @@ describe("agent translation order", () => {
     expect(await display.translateStream("Run tests", "agent-to-user", () => {}, reply)).toBe("translated");
     expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([original, extra, original, extra].map(s => s + "/chat/completions"));
 
-    values.primaryPosition = 1;
+    values.endpoints.reverse();
     fetchFn.mockClear();
     expect(await prompt.translate("修复问题", "user-to-agent", input)).toBe("translated");
     expect(await display.translate("Fix it", "agent-to-user", reply)).toBe("translated");
@@ -47,13 +49,14 @@ describe("agent translation order", () => {
     scope.record("native", "codex");
     scope.record("closed", "translate-claude");
     scope.close("closed");
-    const values = { ...settings(), primaryPosition: 1 };
+    const values = settings();
+    values.endpoints.reverse();
     const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => translated());
     const tr = createTranslator({ providerFor: scope.providerFor, loadConfig: async () => values, fetchFn });
     for (const id of ["native", "closed", "unknown"]) {
       await tr.translate("Reply " + id, "agent-to-user", { contextKey: id });
     }
-    expect(fetchFn.mock.calls.map(([url]) => url)).toEqual(Array(3).fill(original + "/chat/completions"));
+    expect(fetchFn.mock.calls.map(([url]) => url)).toEqual(Array(3).fill(extra + "/chat/completions"));
   });
 
   it("does not forward to a service after the session closes while the primary is in flight", async () => {
@@ -73,7 +76,7 @@ describe("agent translation order", () => {
     let now = 1000;
     const values = { ...settings(), translationContextIdleMinutes: 1, translationContextMaxChars: 5 };
     const fetchFn = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
-      values.fallbackEndpoints = [];
+      values.endpoints.pop();
       return new Response("", { status: 429 });
     }).mockResolvedValueOnce(translated());
     const context = createTranslationContextManager({
@@ -87,7 +90,8 @@ describe("agent translation order", () => {
 
   it.each([...TRANSLATE_PROVIDER_IDS, "native"])("uses the recorded %s owner for compaction", async provider => {
     let now = 500;
-    const values = { ...settings(), translationContextIdleMinutes: 1, translationContextMaxChars: 5, primaryPosition: 1 };
+    const values = { ...settings(), translationContextIdleMinutes: 1, translationContextMaxChars: 5 };
+    values.endpoints.reverse();
     const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => translated());
     const loadConfig = async () => values;
     const context = createTranslationContextManager({ loadConfig, fetchFn, now: () => now, sweepIntervalMs: 0 });
@@ -96,14 +100,15 @@ describe("agent translation order", () => {
     now += 61000;
     await context.sweep();
     expect(fetchFn.mock.calls.map(([url]) => url)).toEqual(
-      Array(2).fill((provider === "native" ? original : extra) + "/chat/completions"));
+      Array(2).fill(extra + "/chat/completions"));
   });
 });
 
 it("does not resend a refused stream to an endpoint after it was removed", async () => {
-  const values = { ...settings(), primaryPosition: 1 };
+  const values = settings();
+  values.endpoints.reverse();
   const fetchFn = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
-    values.fallbackEndpoints = [];
+    values.endpoints.shift();
     return new Response("stream not supported", { status: 400 });
   }).mockResolvedValueOnce(translated());
   const tr = createTranslator({ loadConfig: async () => values, fetchFn, providerFor: () => "translate-acp" });

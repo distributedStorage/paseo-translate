@@ -32,6 +32,8 @@ import {
   TRANSLATE_CLAUDE_PROVIDER_ID,
   displayTranslationDirectionEnabled,
   isTranslateProvider,
+  sameLanguage,
+  type TranslationEndpoint,
   resolveLanguagePair,
   resolveTranslationBatchSystemPrompt,
   resolveTranslationSystemPrompt,
@@ -343,33 +345,47 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   const inflight = deps.inflight ?? createTranslationInflightRegistry();
   const upstream = upstreamGateFor(deps);
   function scopedSettings(values: TranslateSettingsValues, key?: string): TranslateSettingsValues {
-    if (!values.fallbackEndpoints?.length || isTranslateProvider(deps.providerFor?.(key))) return values;
-    return { ...values, fallbackEndpoints: undefined };
+    const provider = deps.providerFor?.(key);
+    if (!isTranslateProvider(provider)) {
+      return { ...values, endpoints: values.endpoints.slice(0, 1), claudePromptTranslationOptIn: false };
+    }
+    return provider !== TRANSLATE_CLAUDE_PROVIDER_ID && values.claudePromptTranslationOptIn
+      ? { ...values, claudePromptTranslationOptIn: false } : values;
   }
 
   const claudePrefix = (id?: string) => deps.originalNamespace ?? (deps.providerFor?.(id) === TRANSLATE_CLAUDE_PROVIDER_ID ? "claude:" : "");
-  // Read pre-upgrade entries for the exact saved URLs on a miss. Promote
-  // them so revisiting a transcript does not bill the same translation again.
-  function readCached(key: string, values: TranslateSettingsValues, endpoint?: CacheEndpoint) {
-    const prefix = endpoint ? backupPrefix(endpoint) : "";
-    const hit = cache.get(prefix + key);
+
+  // Read v1 entries under their old URL or producer prefix only on a miss.
+  // All new writes use the producing service, independent of its position.
+  function readCached(key: TranslationKey, values: TranslateSettingsValues, endpoint: TranslationEndpoint) {
+    const current = serviceKey(key, endpoint);
+    const hit = cache.get(current);
     if (hit !== undefined) return hit;
-    const base = values.endpointBaseUrl;
-    if (!base.endsWith("/") && !endpoint?.baseUrl.endsWith("/")) return undefined;
-    const oldKey = base.endsWith("/")
-      ? key.replace(`"baseUrl":"${digest(requestBaseUrl(base))}"`, `"baseUrl":"${digest(base)}"`)
-      : key;
-    const old = cache.get((endpoint ? rawBackupPrefix(endpoint) : "") + oldKey);
-    if (old !== undefined) cache.set(prefix + key, old);
+    let old = endpoint.baseUrl.endsWith("/") ? cache.get(serviceKey(key, endpoint, true)) : undefined;
+    if (old === undefined && values.endpoints.length > 1 && (endpoint.reasoningEffort ?? "default") === "default") {
+      const prefixes = oldBackupPrefixes(endpoint);
+      for (const base of values.endpoints) {
+        if (base === endpoint || base.protocol === "google-nmt") continue;
+        const baseKey = serviceKey(key, base);
+        for (const prefix of prefixes) {
+          old = cache.get(prefix + baseKey);
+          if (old !== undefined) break;
+        }
+        if (old !== undefined) break;
+      }
+    }
+    if (old !== undefined) cache.set(current, old);
     return old;
   }
 
-  function lookupTranslation(key: string, values: TranslateSettingsValues) {
-    const primary = readCached(key, values);
-    if (primary !== undefined) return primary;
-    for (const endpoint of values.fallbackEndpoints ?? []) {
-      const backup = readCached(key, values, endpoint);
-      if (backup !== undefined) return backup;
+  function lookupTranslation(key: TranslationKey, values: TranslateSettingsValues) {
+    if (key.scope && key.direction === "user-to-agent" && values.claudePromptTranslationOptIn) {
+      const hidden = cache.get(hiddenKey(key));
+      if (hidden !== undefined) return hidden;
+    }
+    for (const endpoint of values.endpoints) {
+      const hit = readCached(key, values, endpoint);
+      if (hit !== undefined) return hit;
     }
     return undefined;
   }
@@ -387,9 +403,9 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   }
 
   type PreparedMiss = {
-    key: string;
+    key: TranslationKey;
     inflightKey: string;
-    source: { prefix: string; nmt: boolean };
+    source: { endpoint?: TranslationEndpoint };
     originalPrefix: string;
     readCache: () => string | undefined;
     totalTimeoutMs: number;
@@ -408,7 +424,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   };
   type SetupResult = { trivial: string } | { cached: string } | PreparedMiss;
   type CacheLookup = { trivial: string } | {
-    key: string;
+    key: TranslationKey;
     values: TranslateSettingsValues;
     pair: LanguagePair;
     systemPrompt: string;
@@ -426,9 +442,10 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     const pair = resolveLanguagePair(values, direction);
     // Already in the agent's language: pass it through before the length cap,
     // which exists for the endpoint, not for the inner agent.
-    if (direction === "user-to-agent" && isUntranslatableForPair(text, pair)) {
+    if (sameLanguage(pair.source, pair.target) || (direction === "user-to-agent" && isUntranslatableForPair(text, pair))) {
       return { trivial: text } as const;
     }
+    if (!values.endpoints.length) throw new Error("No translation service configured");
     if (text.length > TRANSLATION_TEXT_LIMIT) {
       throw new Error(
         `Refusing to translate ${text.length} characters (limit ${TRANSLATION_TEXT_LIMIT})`,
@@ -445,10 +462,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           source: pair.source,
           target: pair.target,
           systemPrompt,
-          endpoint: requestBaseUrl(values.endpointBaseUrl),
-          model: values.endpointModel,
-          protocol: values.endpointProtocol,
-          effort: values.translationReasoningEffort,
+          endpoint: serviceId(values.endpoints[0]),
         }),
       );
     }
@@ -471,10 +485,6 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       direction,
       pair,
       systemPrompt,
-      endpointBaseUrl: values.endpointBaseUrl,
-      endpointModel: values.endpointModel,
-      endpointProtocol: values.endpointProtocol,
-      reasoningEffort: values.translationReasoningEffort,
       ...(useContext ? { scopeKey: contextKey } : {}),
     });
     doneKey();
@@ -510,37 +520,15 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     }
     const promptCacheKey = scopeKey === undefined ? undefined : resolveSessionPromptCacheKey(scopeKey);
     if (scopeKey !== undefined) await backendFor(scopeKey);
-    const source = { prefix: "", nmt: false };
-    const client = createTranslationClient(
-      {
-        allowLegacyEof: !values.fallbackEndpoints?.length,
-        baseUrl: values.endpointBaseUrl,
-        apiKey: values.endpointApiKey,
-        model: values.endpointModel,
-        timeoutMs: values.translationTimeoutMs,
-        reasoningEffort: values.translationReasoningEffort,
-        protocol: values.endpointProtocol,
-        fastMode: values.endpointFastMode,
-        // One key per session scope: every request of the session replays the
-        // same prefix, so a stable key is what makes an endpoint's prompt
-        // cache reachable at all. Standalone translations have no replayable
-        // prefix, so they send no key.
-        ...(promptCacheKey !== undefined
-          ? { promptCacheKey }
-          : {}),
-      },
-      values.fallbackEndpoints,
-      {
-        fetchFn: deps.fetchFn,
-        primaryPosition: values.primaryPosition,
-        currentSettings: async () => scopedSettings(await deps.loadConfig(), contextKey),
-        source: { texts: [text], pair },
-        onSuccess: (backup) => {
-          source.prefix = backup ? backupPrefix(backup) : "";
-          source.nmt = backup?.protocol === "google-nmt";
-        },
-      },
-    );
+    const source: PreparedMiss["source"] = {};
+    const client = createTranslationClient(values.endpoints, {
+      timeoutMs: values.translationTimeoutMs,
+      promptCacheKey,
+      fetchFn: deps.fetchFn,
+      currentSettings: async () => scopedSettings(await deps.loadConfig(), contextKey),
+      source: { texts: [text], pair },
+      onSuccess: endpoint => { source.endpoint = endpoint; },
+    });
     const systemContent =
       snapshot !== undefined && snapshot.memory.length > 0
         ? `${systemPrompt}\n\nEstablished translation conventions for this session (apply consistently):\n${snapshot.memory}`
@@ -557,14 +545,14 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     const userContent = wrapTranslationInput(text);
     // Changing a backup must not invalidate completed translations. Only
     // concurrent jobs need to agree on which services may receive the text.
-    const route = routeDigest(values);
+    const route = values.endpoints.map(serviceId);
     return {
       key,
       source,
       originalPrefix: claudePrefix(contextKey),
       readCache: () => lookupTranslation(key, values),
-      inflightKey: route ? key + ":" + route : key,
-      totalTimeoutMs: values.translationTimeoutMs * (route ? 2 : 1),
+      inflightKey: JSON.stringify([key, route]),
+      totalTimeoutMs: values.translationTimeoutMs * (route.length > 1 ? 2 : 1),
       client,
       prefixMessages: messages,
       systemPrompt,
@@ -610,9 +598,10 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     direction: TranslateDirection,
   ): void {
     const done = step.start("commit", `chars=${translated.length}`);
-    cache.set(prepared.source.prefix + prepared.key, translated);
+    const producer = prepared.source.endpoint;
+    cache.set(producer ? serviceKey(prepared.key, producer) : hiddenKey(prepared.key), translated);
     if (direction === "user-to-agent") rememberOriginalFragment(cache, translated, source, prepared.originalPrefix);
-    if (prepared.recordContext !== undefined && !prepared.source.nmt) {
+    if (prepared.recordContext !== undefined && producer?.protocol !== "google-nmt") {
       deps.context?.record(
         prepared.recordContext.scopeKey,
         direction,
@@ -848,8 +837,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
               accept(rows, producers) {
                 positional = rows;
                 producers.forEach((producer, i) => {
-                  packPrepared[i].source.prefix = producer ? backupPrefix(producer) : "";
-                  packPrepared[i].source.nmt = producer?.protocol === "google-nmt";
+                  packPrepared[i].source.endpoint = producer;
                 });
               },
             },
@@ -913,6 +901,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     },
     async rememberPromptDisplay(fragments, options) {
       const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
+      if (sameLanguage(values.userLanguage, values.agentLanguage)) return;
       const scope = promptDisplayScope(values, options?.contextKey);
       // Live rows may omit attachment JSON that replayed rows retain.
       const prose = fragments.filter((fragment) => !isSerializedAttachment(fragment.original));
@@ -929,20 +918,17 @@ export function createTranslator(deps: TranslatorDeps): Translator {
         for (const fragment of variant) {
           const part = promptTranslationParts(fragment.original);
           if (!part || fragment.original === fragment.translated) continue;
-          const rawKey = promptDisplayKey(values, part.body, scope).slice(PROMPT_DISPLAY_KEY_PREFIX.length);
+          const key = promptKey(values, part.body, scope);
           const result = fragment.translated.slice(part.prefix.length);
-          if (readCached(rawKey, values) === result) continue;
-          for (const endpoint of values.fallbackEndpoints ?? []) {
-            const prefix = backupPrefix(endpoint);
-            if (readCached(rawKey, values, endpoint) === result) providers.add(prefix);
-          }
+          const producer = values.endpoints.find(e => readCached(key, values, e) === result);
+          if (producer) providers.add(serviceId(producer));
+          else if (cache.get(hiddenKey(key)) === result) providers.add("hidden");
         }
-        const namespace = deps.providerFor?.(options?.contextKey) === TRANSLATE_CLAUDE_PROVIDER_ID ? "claude:" : "";
-        const write = (key: string) => {
-          if (providers.size) cache.set("routed:" + key, JSON.stringify({ providers: [...providers], display }));
-          else cache.set(namespace + key, display);
+        const namespace = claudePrefix(options?.contextKey);
+        const write = (key: TranslationKey) => {
+          cache.set(namespace + displayKey(key), JSON.stringify({ providers: [...providers], display }));
         };
-        write(promptDisplayKey(values, parts.body, scope));
+        write(promptKey(values, parts.body, scope));
         if (scope !== undefined) {
           // Scope-free mirror. The prompt path and the display path do not
           // always agree on a session identity: the ACP proxy keys by its
@@ -953,39 +939,32 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           // time. Read only after this session's own entry misses (see
           // restorePromptDisplay), so per-session terminology still wins
           // whenever it is addressable.
-          write(promptDisplayKey(values, parts.body));
+          write(promptKey(values, parts.body));
         }
       }
     },
     async restorePromptDisplay(text, options) {
       const values = scopedSettings(await deps.loadConfig(), options?.contextKey);
+      if (sameLanguage(values.userLanguage, values.agentLanguage)) return text;
       const scope = promptDisplayScope(values, options?.contextKey);
-      const read = (key: string): string | undefined => {
-        const saved = readCached(claudePrefix(options?.contextKey) + key, values) ?? readCached(key, values);
-        if (saved !== undefined || !values.fallbackEndpoints?.length) return saved;
-        const raw = readCached("routed:" + key, values);
-        if (!raw) return undefined;
-        try {
-          const { providers, display } = JSON.parse(raw);
-          if (typeof display !== "string" || !Array.isArray(providers)) return undefined;
-          // Old routed displays embed the original backup URL hash in their value.
-          const enabled = new Map<string, string>();
-          for (const endpoint of values.fallbackEndpoints) {
-            const prefix = backupPrefix(endpoint);
-            enabled.set(prefix, prefix);
-            enabled.set(rawBackupPrefix(endpoint), prefix);
-          }
-          if (!providers.every(p => enabled.has(p))) return undefined;
-          if (providers.some(p => enabled.get(p) !== p)) {
-            cache.set("routed:" + key, JSON.stringify({ providers: providers.map(p => enabled.get(p)), display }));
-          }
-          return display;
-        } catch { /* Damaged cache entries are misses. */ }
-        return undefined;
+      const namespace = claudePrefix(options?.contextKey);
+      const read = (key: TranslationKey): string | undefined => {
+        const enabled = new Set(values.endpoints.map(serviceId));
+        if (values.claudePromptTranslationOptIn && namespace) enabled.add("hidden");
+        const stored = namespace + displayKey(key);
+        const raw = cache.get(stored);
+        if (raw !== undefined) {
+          try {
+            const { providers, display } = JSON.parse(raw);
+            if (typeof display === "string" && Array.isArray(providers) && providers.every(p => enabled.has(p))) return display;
+          } catch { /* Damaged cache entries are misses. */ }
+          return undefined;
+        }
+        return restoreV1Display(cache, values.endpoints, key, namespace, stored);
       };
-      const own = read(promptDisplayKey(values, text, scope));
+      const own = read(promptKey(values, text, scope));
       if (own !== undefined || scope === undefined) return own;
-      return read(promptDisplayKey(values, text));
+      return read(promptKey(values, text));
     },
     async translate(text, direction, options) {
       const prepared = await setup(text, direction, options?.contextKey);
@@ -1264,8 +1243,8 @@ export function createTranslateHandler(
     const callOptions = { contextKey: input.sessionKey, signal: controller.signal };
     const work = (async () => {
       const values = await deps.loadConfig();
-      routed = !!values.fallbackEndpoints?.length && isTranslateProvider(deps.providerFor?.(input.sessionKey));
-      if (!displayTranslationDirectionEnabled(values, input.direction)) {
+      routed = values.endpoints.length > 1 && isTranslateProvider(deps.providerFor?.(input.sessionKey));
+      if (sameLanguage(values.userLanguage, values.agentLanguage) || !displayTranslationDirectionEnabled(values, input.direction)) {
         // Matching display switch off: the renderer keeps the original text.
         return { text: input.text };
       }
@@ -1458,7 +1437,7 @@ export function createTranslateStreamManager(
     async start(input: TranslateStreamStartInput): Promise<{ jobId: string }> {
       const values = await deps.loadConfig();
       const jobId = randomUUID();
-      if (!displayTranslationDirectionEnabled(values, input.direction)) {
+      if (sameLanguage(values.userLanguage, values.agentLanguage) || !displayTranslationDirectionEnabled(values, input.direction)) {
         // Parity with the unary handler: the renderer keeps the original.
         jobs.set(jobId, newJob(input.text, true));
         return { jobId };
@@ -1551,84 +1530,75 @@ export function createTranslateStreamCancelHandler(manager: TranslateStreamManag
   };
 }
 
-interface CacheKeyInput {
-  text: string;
-  direction: TranslateDirection;
-  pair: LanguagePair;
-  systemPrompt: string;
-  endpointBaseUrl: string;
-  endpointModel: string;
-  endpointProtocol: string;
-  reasoningEffort: string;
-  /**
-   * Session scope (agent id for the direct providers and the client display
-   * path; the inner ACP session id for the ACP proxy) when the request runs
-   * on the context path. Keeps one session's translations out of another
-   * session's namespace. The compacted memory digest deliberately does NOT
-   * join the key: compaction rewrites the memory mid-session's-life, and a
-   * memory-bearing key would drop every cached translation of that session —
-   * re-billing the whole conversation on its next open. undefined (field
-   * omitted) keeps the standalone key shape compatible with cache files
-   * written before transcripts existed.
-   */
-  scopeKey?: string;
-}
-
-/**
- * Opaque cache key. JSON encoding delimits every field, so pathological
- * language or model strings cannot collide across settings combinations;
- * long fields enter as sha-256 digests.
- */
-function cacheKey(input: CacheKeyInput): string {
-  return JSON.stringify({
-    direction: input.direction,
-    source: input.pair.source,
-    target: input.pair.target,
-    baseUrl: digest(requestBaseUrl(input.endpointBaseUrl)),
-    model: digest(input.endpointModel),
-    protocol: input.endpointProtocol,
-    effort: input.reasoningEffort,
-    prompt: digest(input.systemPrompt),
-    ...(input.scopeKey !== undefined ? { scope: input.scopeKey } : {}),
-    text: digest(input.text),
-  });
-}
-
-/** No credentials or list positions in persisted keys. */
-type CacheEndpoint = Pick<NonNullable<TranslateSettingsValues["fallbackEndpoints"]>[number], "baseUrl" | "model" | "protocol">;
-function backupPrefix(endpoint: CacheEndpoint): string {
-  return rawBackupPrefix({ ...endpoint, baseUrl: requestBaseUrl(endpoint.baseUrl) });
-}
-
-function rawBackupPrefix(endpoint: CacheEndpoint): string {
-  return "claude:backup:" + digest(JSON.stringify([endpoint.baseUrl, endpoint.model, endpoint.protocol])) + ":";
-}
-
-function routeDigest(values: TranslateSettingsValues): string | undefined {
-  const backups = values.fallbackEndpoints;
-  if (!backups?.length) return undefined;
-  return digest(JSON.stringify([values.primaryPosition ?? 0, backups.map(backupPrefix)]));
-}
-
 function digest(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-function promptDisplayKey(
-  values: TranslateSettingsValues,
-  text: string,
-  scopeKey?: string,
-): string {
+// The language, instructions and scope are shared by all attempts. Keep text,
+// keys and the evolving transcript out of the persistent cache identity.
+function cacheKey(input: {
+  text: string; direction: TranslateDirection; pair: LanguagePair; systemPrompt: string; scopeKey?: string;
+}) {
+  return {
+    direction: input.direction, source: input.pair.source, target: input.pair.target,
+    prompt: digest(input.systemPrompt), scope: input.scopeKey, text: digest(input.text),
+  };
+}
+type TranslationKey = ReturnType<typeof cacheKey>;
+
+function serviceFields(endpoint: TranslationEndpoint, raw = false) {
+  return {
+    baseUrl: digest(raw ? endpoint.baseUrl : requestBaseUrl(endpoint.baseUrl)),
+    model: digest(endpoint.model), protocol: endpoint.protocol, effort: endpoint.reasoningEffort ?? "default",
+  };
+}
+function serviceId(endpoint: TranslationEndpoint) {
+  return digest(JSON.stringify(serviceFields(endpoint)));
+}
+
+// Retain the original wire field order so existing single-service hits survive.
+function serviceKey(key: TranslationKey, endpoint: TranslationEndpoint, raw = false) {
+  const { direction, source, target, prompt, scope, text } = key;
+  return JSON.stringify({ direction, source, target, ...serviceFields(endpoint, raw), prompt, scope, text });
+}
+
+const hiddenKey = (key: TranslationKey) => "hidden:" + JSON.stringify(key);
+const displayKey = (key: TranslationKey) => "prompt-display:v2:" + JSON.stringify(key);
+
+function promptKey(values: TranslateSettingsValues, text: string, scopeKey?: string) {
   const pair = resolveLanguagePair(values, "user-to-agent");
-  return `prompt-display:v1:${cacheKey({
-    text,
-    direction: "user-to-agent",
-    pair,
-    systemPrompt: resolveTranslationSystemPrompt(values, pair),
-    endpointBaseUrl: values.endpointBaseUrl,
-    endpointModel: values.endpointModel,
-    endpointProtocol: values.endpointProtocol,
-    reasoningEffort: values.translationReasoningEffort,
-    scopeKey,
-  })}`;
+  return cacheKey({ text, direction: "user-to-agent", pair, systemPrompt: resolveTranslationSystemPrompt(values, pair), scopeKey });
+}
+
+function oldBackupPrefixes(e: TranslationEndpoint) {
+  const urls = new Set([requestBaseUrl(e.baseUrl), e.baseUrl]);
+  return Array.from(urls, url => "claude:backup:" + digest(JSON.stringify([url, e.model, e.protocol])) + ":");
+}
+
+function restoreV1Display(cache: TranslationCacheStore, endpoints: TranslationEndpoint[], key: TranslationKey,
+  namespace: string, stored: string): string | undefined {
+  for (const endpoint of endpoints) {
+    const old = PROMPT_DISPLAY_KEY_PREFIX + serviceKey(key, endpoint);
+    let display = cache.get(namespace + old) ?? cache.get(old);
+    let providers = [serviceId(endpoint)];
+    if (display === undefined) {
+      const routed = cache.get("routed:" + old);
+      if (!routed) continue;
+      try {
+        const data = JSON.parse(routed);
+        if (typeof data.display !== "string" || !Array.isArray(data.providers)) continue;
+        const enabled = new Map<string, string>();
+        for (const e of endpoints) {
+          if ((e.reasoningEffort ?? "default") !== "default") continue;
+          for (const prefix of oldBackupPrefixes(e)) enabled.set(prefix, serviceId(e));
+        }
+        if (!data.providers.every((p: string) => enabled.has(p))) continue;
+        providers = data.providers.map((p: string) => enabled.get(p));
+        display = data.display;
+      } catch { continue; }
+    }
+    cache.set(stored, JSON.stringify({ providers, display }));
+    return display;
+  }
+  return undefined;
 }
