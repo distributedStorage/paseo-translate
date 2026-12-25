@@ -3,6 +3,13 @@
 [Set the service order](../README.md#agent-translation-order) in Paseo. Added
 endpoints require HTTPS except on loopback. Each has its own credentials.
 
+## Local model
+
+For a local OpenAI-compatible server, select **Chat Completions** and enter
+its base URL (for example, `http://127.0.0.1:11434/v1`) and model name.
+Leave the key blank only if the server allows it. Here, `127.0.0.1` means
+the machine running the Paseo daemon.
+
 ## Google setup
 
 | Service | Endpoint protocol | Settings |
