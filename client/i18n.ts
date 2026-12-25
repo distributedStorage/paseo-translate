@@ -140,6 +140,7 @@ const en = {
   endpointProtocolHint:
     "Responses is the current OpenAI API (default); switch to Chat Completions if your gateway has no /v1/responses route",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast (recommended)",
   endpointFastModeHint: "Use Fast processing on supported endpoints. OpenAI charges a higher token rate.",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
@@ -312,7 +313,8 @@ const zhCN: PluginDictionary = {
   endpointProtocol: "接口协议",
   endpointProtocolHint: "Responses 是现行的 OpenAI API（默认）；若网关没有 /v1/responses 路由，请切换到 Chat Completions",
   endpointFastMode: "API Fast 加速",
-  endpointFastModeHint: "在支持的接口上为翻译请求使用 Fast 档。OpenAI 的 Fast 单价更高。",
+  endpointFastRecommended: "API Fast 加速（推荐开启）",
+  endpointFastModeHint: "对 API 使用 Fast 模式，价格更高但翻译速度更快。",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
   reasoningEffort: "推理强度",
@@ -473,6 +475,7 @@ const ja: PluginDictionary = {
   endpointProtocolHint:
     "Responses は現在の OpenAI API（既定）です。ゲートウェイに /v1/responses ルートがない場合は Chat Completions に切り替えてください",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast（推奨）",
   endpointFastModeHint: "対応エンドポイントで Fast 処理を使います。OpenAI のトークン単価は高くなります。",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
@@ -637,6 +640,7 @@ const ko: PluginDictionary = {
   endpointProtocolHint:
     "Responses는 현재 OpenAI API(기본값)입니다. 게이트웨이에 /v1/responses 경로가 없으면 Chat Completions로 전환하세요",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast (권장)",
   endpointFastModeHint: "지원되는 엔드포인트에서 Fast 처리를 사용합니다. OpenAI의 토큰 단가가 더 높습니다.",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
@@ -802,6 +806,7 @@ const fr: PluginDictionary = {
   endpointProtocolHint:
     "Responses est l'API OpenAI actuelle (par défaut) ; passez à Chat Completions si votre passerelle n'a pas de route /v1/responses",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast (recommandé)",
   endpointFastModeHint: "Utilise le traitement Fast sur les endpoints compatibles. Le prix par token OpenAI est plus élevé.",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
@@ -971,6 +976,7 @@ const es: PluginDictionary = {
   endpointProtocolHint:
     "Responses es la API actual de OpenAI (predeterminada); cambia a Chat Completions si tu gateway no tiene la ruta /v1/responses",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast (recomendado)",
   endpointFastModeHint: "Usa el procesamiento Fast en los endpoints compatibles. OpenAI cobra más por token.",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
@@ -1140,6 +1146,7 @@ const ru: PluginDictionary = {
   endpointProtocolHint:
     "Responses — актуальный API OpenAI (по умолчанию); переключитесь на Chat Completions, если у шлюза нет маршрута /v1/responses",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast (рекомендуется)",
   endpointFastModeHint: "Использует режим Fast на поддерживаемых эндпоинтах. Цена токена OpenAI выше.",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
@@ -1306,6 +1313,7 @@ const ptBR: PluginDictionary = {
   endpointProtocolHint:
     "Responses é a API atual da OpenAI (padrão); mude para Chat Completions se o seu gateway não tiver a rota /v1/responses",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast (recomendado)",
   endpointFastModeHint: "Usa o processamento Fast em endpoints compatíveis. A OpenAI cobra mais por token.",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
@@ -1472,6 +1480,7 @@ const ar: PluginDictionary = {
   endpointProtocolHint:
     "Responses هي واجهة OpenAI الحالية (الافتراضية)؛ بدّل إلى Chat Completions إذا لم يكن لدى البوابة مسار ‎/v1/responses",
   endpointFastMode: "API Fast",
+  endpointFastRecommended: "API Fast (موصى به)",
   endpointFastModeHint: "يستخدم معالجة Fast في نقاط النهاية المدعومة. سعر الرمز لدى OpenAI أعلى.",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",

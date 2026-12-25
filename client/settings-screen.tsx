@@ -728,7 +728,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
           {row === null ? (
             <>
               <SettingsSwitch
-                label={t("endpointFastMode")}
+                label={t(endpointLabel(null, active.endpointBaseUrl, "") === "OpenAI" ? "endpointFastRecommended" : "endpointFastMode")}
                 hint={t("endpointFastModeHint")}
                 value={active.endpointFastMode}
                 onValueChange={changeEndpointFastMode}
