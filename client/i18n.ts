@@ -233,7 +233,7 @@ const en = {
   testCost: "One request per valid service. Charges may apply. No fallback. Up to {seconds}s each.",
   testCheck: "Check the endpoint, languages and timeout. Save a non-local HTTP address first.",
   stopped: "Stopped",
-  testSample: "Short test sentence",
+  testSample: "Enter a test sentence",
   testTime: "This run",
   testSkipped: "Skipped",
   testStop: "Stop",

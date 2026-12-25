@@ -9,19 +9,18 @@ const pair = { source: "en", target: "fr" };
 const input = endpointTestRpc.input.parse({ id: "test", endpoint, pair, sample });
 
 it("measures the complete body, never returns provider text and never reuses a previous sample", async () => {
+  let elapsed = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
   const fetchFn = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
-    start(controller) {
-      setTimeout(() => {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: "private reply" } }] })));
-        controller.close();
-      }, 30);
+    pull(controller) {
+      elapsed += 30;
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: "private reply" } }] })));
+      controller.close();
     },
-  }) as unknown as ConstructorParameters<typeof Response>[0]));
-  for (let i = 0; i < 2; i++) {
-    const result = await testEndpoint(input, fetchFn);
-    expect(result).toEqual({ ms: expect.any(Number) });
-    expect("ms" in result && result.ms).toBeGreaterThanOrEqual(25);
-  }
+  }, { highWaterMark: 0 }) as unknown as ConstructorParameters<typeof Response>[0]));
+  try {
+    for (let i = 0; i < 2; i++) expect(await testEndpoint(input, fetchFn)).toEqual({ ms: 30 });
+  } finally { clock.mockRestore(); }
   expect(fetchFn).toHaveBeenCalledTimes(2);
   const [url, init] = fetchFn.mock.calls[0];
   expect(url).toBe("http://127.0.0.1:11434/v1/chat/completions");
@@ -131,4 +130,16 @@ it("Stop aborts the active request, guards duplicate IDs and releases the handle
   expect(tests.stop(input.id)).toBe(true);
   expect(await result).toEqual({ error: "stopped" });
   expect(tests.stop(input.id)).toBe(false);
+});
+
+it("aborts unfinished calls on plugin unload", async () => {
+  const tests = createEndpointTests(async () => undefined, stalled);
+  const results = [tests.start(input), tests.start({ ...input, id: "another" })];
+  tests.dispose();
+  expect(await Promise.all(results)).toEqual([{ error: "stopped" }, { error: "stopped" }]);
+});
+
+it("classifies an embedded provider failure even with HTTP 200", async () => {
+  const result = await testEndpoint(input, async () => Response.json({ error: { status: "UNAVAILABLE" } }));
+  expect(result).toEqual({ error: "service" });
 });

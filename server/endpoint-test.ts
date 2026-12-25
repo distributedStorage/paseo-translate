@@ -7,6 +7,9 @@ import { createLlmClient, EndpointUnavailable } from "./llm-client";
 export function createEndpointTests(savedUrl: () => Promise<string | undefined>, send = fetch) {
   const running = new Map<string, AbortController>();
   return {
+    dispose() {
+      for (const controller of running.values()) controller.abort();
+    },
     stop(id: string) {
       const controller = running.get(id);
       controller?.abort();
@@ -63,6 +66,7 @@ export async function testEndpoint(input: TestInput, fetchFn: typeof fetch = fet
     if (status === 401 || status === 403) return { error: "access", status };
     if (status === 408 || status === 504) return { error: "timeout", status };
     if (status && status >= 300) return { error: status >= 500 ? "service" : "request", status };
+    if (error instanceof EndpointUnavailable && error.kind === "service") return { error: "service" };
     return { error: status ? "invalid" : "network" };
   } finally {
     clearTimeout(timer);

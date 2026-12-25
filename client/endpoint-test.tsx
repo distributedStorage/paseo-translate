@@ -24,12 +24,14 @@ export function useEndpointTest(draft: Draft | null, revision: string | undefine
   const [wide, setWide] = useState(false);
   const [sample, setSample] = useState<string>();
   const [pending, setPending] = useState("");
+  const [stopped, setStopped] = useState(false);
   const [results, setResults] = useState<EndpointResult[]>([]);
   const run = useRef<AbortController | null>(null);
   // A draft edit, reload or unmount invalidates the current result and any
   // queued requests. The already dispatched request may still be billed.
   useLayoutEffect(() => {
     setResults([]);
+    setStopped(false);
     setOpen(false);
     setSample(undefined);
     return () => run.current?.abort();
@@ -67,6 +69,7 @@ export function useEndpointTest(draft: Draft | null, revision: string | undefine
     const pair = { source: active.userLanguage.trim(), target: active.agentLanguage.trim() };
     const lang = googleLanguage(pair.source).toLowerCase().split(/[-_]/)[0];
     const text = sample ?? (Object.hasOwn(samples, lang) ? samples[lang] : "");
+    const timeout = Number(active.timeoutText);
     const jobs = active.endpointOrder.map((row, rank) => {
       const label = endpointLabel(row, active.endpointBaseUrl, t("newEndpoint"));
       const endpoint = row ?? { baseUrl: active.endpointBaseUrl, model: active.endpointModel,
@@ -74,7 +77,7 @@ export function useEndpointTest(draft: Draft | null, revision: string | undefine
       const parsed = endpointTestRpc.input.safeParse({
         id: String(rank), // A unique run prefix is added only on dispatch.
         original: !row && endpoint.baseUrl.trim() === savedUrl,
-        endpoint, pair, sample: text, timeoutMs: Number(active.timeoutText),
+        endpoint, pair, sample: text, timeoutMs: timeout,
         fastMode: !row && active.endpointFastMode, reasoningEffort: row ? "default" : active.reasoningEffort,
       });
       return { label, rank, input: parsed.success ? parsed.data : null };
@@ -86,6 +89,7 @@ export function useEndpointTest(draft: Draft | null, revision: string | undefine
       const controller = new AbortController();
       run.current = controller;
       setOpen(false);
+      setStopped(false);
       setResults([]);
       try {
         await runEndpointTests(batch, controller.signal, probe, cancel, setPending,
@@ -111,7 +115,7 @@ export function useEndpointTest(draft: Draft | null, revision: string | undefine
           {action(t("testCurrent"), [jobs[index]], !jobs[index].input)}
           {jobs.length > 1 && action(t("testAll", { n: valid }), jobs, !valid)}
         </View>
-        <Text style={muted}>{t("testCost", { seconds: Math.min(20, Number(active.timeoutText) / 1000) || 20 })}</Text>
+        <Text style={muted}>{t("testCost", { seconds: timeout >= 1000 ? Math.min(20, timeout / 1000) : 20 })}</Text>
         {!jobs[index].input && <Text style={{ color: colors.statusDanger }}>
           {!text.trim() ? t("testSample") : t("testCheck")}
         </Text>}
@@ -126,16 +130,19 @@ export function useEndpointTest(draft: Draft | null, revision: string | undefine
       {results.map(({ rank, label, result }) => {
         const skipped = result === "skipped";
         const ok = !skipped && "ms" in result;
-        const best = ok && !pending && times.length > 1 && result.ms === Math.min(...times);
+        const best = ok && !stopped && !pending && times.length > 1 && result.ms === Math.min(...times);
         const detail = skipped ? t("testSkipped") : ok ? result.ms + " ms"
           : t(result.error) + (result.status ? " (" + result.status + ")" : "");
         return <Text key={rank} style={{ color: best ? colors.statusSuccess : skipped ? colors.foregroundMuted
           : ok ? colors.foreground : colors.statusDanger }}>{rank + 1} {label} · {detail}</Text>;
       })}
-      {pending ? <Text style={muted}>{pending}…</Text> : null}
+      {stopped ? <Text style={muted}>{t("stopped")}</Text> : pending ? <Text style={muted}>{pending}…</Text> : null}
       <Pressable accessibilityRole="button" accessibilityLabel={pending ? t("testStop") : t("testClose")}
         style={{ marginLeft: "auto", padding: 6 }}
-        onPress={() => pending ? run.current?.abort() : setResults([])}>
+        onPress={() => {
+          if (!pending) setResults([]);
+          else { setStopped(true); run.current?.abort(); }
+        }}>
         <Text style={muted}>{pending ? t("testStop") : "✕"}</Text>
       </Pressable>
     </View>

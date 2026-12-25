@@ -266,6 +266,7 @@ export default function contribute(server: PluginServerContext) {
   handleTraced(server, step, promptCacheKeySetRpc, ({ sessionKey, action }) =>
     promptCacheKeys.configure(sessionKey, action));
   return () => {
+    tests.dispose();
     settingsReader.dispose();
     cacheDefaultsReader.dispose();
     void cpuProfile?.dispose();
