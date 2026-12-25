@@ -539,8 +539,8 @@ describe("streaming translation jobs", () => {
     const context = createTranslationContextManager({ loadConfig: async () => values, memoryStore, sweepIntervalMs: 0 });
     const deps = { loadConfig: async () => values, context, cacheStore: createMemoryTranslationCacheStore(), fetchFn: async () => { throw new Error("Display must use its own prompt cache"); } };
     const translator = createTranslator(deps);
-    await translator.rememberPromptDisplay([{ original: "bank", translated: "financial bank" }], { contextKey: "agent-a" });
-    await translator.rememberPromptDisplay([{ original: "bank", translated: "river bank" }], { contextKey: "agent-b" });
+    await translator.rememberPromptDisplay([{ original: "bank", translated: "financial bank" }], { fromTranscript: true, contextKey: "agent-a" });
+    await translator.rememberPromptDisplay([{ original: "bank", translated: "river bank" }], { fromTranscript: true, contextKey: "agent-b" });
     const handler = createTranslateHandler(deps);
     await expect(handler({ text: "bank", direction: "user-to-agent", sessionKey: "agent-a" })).resolves.toEqual({ text: "financial bank" });
     await expect(handler({ text: "bank", direction: "user-to-agent", sessionKey: "agent-b" })).resolves.toEqual({ text: "river bank" });
@@ -557,7 +557,7 @@ describe("streaming translation jobs", () => {
       { original: attachment, translated: attachment },
       { original: "World", translated: "DE:World" },
     ];
-    await translator.rememberPromptDisplay(fragments);
+    await translator.rememberPromptDisplay(fragments, { fromTranscript: true });
     const manager = createTranslateStreamManager(deps);
     const full = await manager.start({ text: `Hello\n${attachment}\nWorld`, direction: "user-to-agent", sessionKey: "agent-1" });
     await expect(manager.poll(full)).resolves.toEqual({ text: `DE:Hello\n${attachment}\nDE:World`, done: true });
@@ -993,7 +993,7 @@ describe("session translation context", () => {
 
     await translator.rememberPromptDisplay(
       [{ original: "Same prompt", translated: "T:Same prompt" }],
-      { contextKey: "agent-1" },
+      { fromTranscript: true, contextKey: "agent-1" },
     );
     await expect(
       translator.restorePromptDisplay("Same prompt", { contextKey: "agent-1" }),
@@ -1036,7 +1036,7 @@ describe("session translation context", () => {
     const translator = createTranslator(deps);
     await translator.rememberPromptDisplay(
       [{ original: "Same prompt", translated: "T:Same prompt" }],
-      { contextKey: "inner-acp-session" },
+      { fromTranscript: true, contextKey: "inner-acp-session" },
     );
     const handler = createTranslateHandler(deps);
     await expect(
@@ -1045,7 +1045,7 @@ describe("session translation context", () => {
     // The session's own scope still wins when it is addressable.
     await translator.rememberPromptDisplay(
       [{ original: "Same prompt", translated: "T:own prompt" }],
-      { contextKey: "agent-1" },
+      { fromTranscript: true, contextKey: "agent-1" },
     );
     await expect(
       handler({ text: "Same prompt", direction: "user-to-agent", sessionKey: "agent-1" }),
@@ -1584,4 +1584,16 @@ it("does not attribute a hidden Claude translation to an HTTP service", async ()
   expect(await tr.translate("Hello", "user-to-agent", { contextKey: "hidden" })).toBe("HTTP");
   expect(calls).toHaveLength(1);
   context.dispose();
+});
+
+it("does not cache an unattributed live fragment after its producer was removed", async () => {
+  const config = { ...values };
+  const tr = createTranslator({ loadConfig: async () => config, fetchFn: translatingFetch([], text => "T:" + text) });
+  const translated = await tr.translate("One", "user-to-agent");
+  config.endpoints = [{ ...values.endpoints[0], model: "new" }];
+  const other = await tr.translate("Two", "user-to-agent");
+  await tr.rememberPromptDisplay([{ original: "One", translated }, { original: "Two", translated: other }]);
+  expect(await tr.restorePromptDisplay("One\nTwo")).toBeUndefined();
+  await tr.rememberPromptDisplay([{ original: "Two", translated: other }]);
+  expect(await tr.restorePromptDisplay("Two")).toBe(other);
 });

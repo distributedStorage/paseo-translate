@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { cancelTestRpc, endpointTestRpc } from "../shared/endpoint-test";
-import { googleLanguage, type TranslationEndpoint } from "../shared/translate";
+import { googleLanguage, sameLanguage, type TranslationEndpoint } from "../shared/translate";
 import { runEndpointTests, type EndpointResult } from "./run-endpoint-tests";
 import { endpointError, endpointLabel } from "./endpoint-order";
 import type { Draft } from "./settings-screen";
@@ -65,6 +65,7 @@ export function useEndpointTest(draft: Draft | null, revision: string | undefine
   function menu(active: Draft, index: number, saved: TranslationEndpoint[]) {
     if (!open) return null;
     const pair = { source: active.userLanguage.trim(), target: active.agentLanguage.trim() };
+    if (sameLanguage(pair.source, pair.target)) return <Text style={muted}>{t("sameLanguageHint")}</Text>;
     const lang = googleLanguage(pair.source).toLowerCase().split(/[-_]/)[0];
     const text = sample ?? (Object.hasOwn(samples, lang) ? samples[lang] : "");
     const timeout = Number(active.timeoutText);

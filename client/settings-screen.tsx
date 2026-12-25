@@ -18,6 +18,7 @@ import {
   MAX_ENDPOINTS,
   endpointCapabilities,
   sameLanguage,
+  incompleteEndpoint,
   type TranslationEndpoint,
   translationLlmModel,
   translationLlmProject,
@@ -335,7 +336,14 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const save = useCallback(async () => {
     if (ready === null || active === null) return;
-    const invalid = errors.findIndex(Boolean);
+    const invalid = errors.findIndex((error, i) => {
+      if (!error) return false;
+      // Preserve an untouched incomplete import when saving unrelated changes.
+      const row = active.endpointOrder[i];
+      const saved = ready.values.endpoints[row.rowId];
+      return !saved || !incompleteEndpoint(saved) || row.baseUrl !== saved.baseUrl ||
+        row.apiKey !== saved.apiKey || row.model !== saved.model || row.protocol !== saved.protocol;
+    });
     // Keep the first-run language preferences editable before setup.
     const [first] = active.endpointOrder;
     const unconfigured = !ready.values.endpoints.length && active.endpointOrder.length === 1 &&
@@ -706,7 +714,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
               disabled={settings.saving}
             />
           )}
-          {selectedError && (hasOrder || draftError) && (
+          {selectedError && (hasOrder || draftError || ready.values.endpoints.length > 0) && (
             <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{t(selectedError)}</Text>
           )}
         </SettingsCard>

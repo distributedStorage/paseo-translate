@@ -364,6 +364,19 @@ describe("notification provider", () => {
     await h.connection.close();
   });
 
+  it("does not add a duplicate assistant preview for equivalent languages", async () => {
+    const h = await harness({ language: "English", pluginTimeline: false });
+    await h.open();
+    h.turn("started");
+    h.text("Done");
+    h.turn("completed");
+    await h.flush();
+    expect(h.requests).toEqual([]);
+    expect(h.previews()).toEqual([]);
+    expect(completionBody(h.events)).toBe("Done");
+    await h.connection.close();
+  });
+
   it("rejects preview-enabled sessions on hosts without plugin timeline support", async () => {
     const h = await harness({ pluginTimeline: false });
     await expect(h.open()).rejects.toThrow("timeline.plugin support");

@@ -10,7 +10,7 @@ const step = createStepTracer();
 import type { TranslationCacheStore } from "./translation-cache-store";
 import type { PromptCacheKeyManager } from "./prompt-cache-key";
 import {
-  isTranslateProvider,
+  visibleEndpoints,
   sameLanguage,
   resolveLanguagePair,
   unwrapTranslationInput,
@@ -198,8 +198,7 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
     // Restrict visibility before filtering: a Google-only scope may never
     // send a transcript to a different service just to compact its memory.
     const eligible = (settings: TranslateSettingsValues) => {
-      const visible = isTranslateProvider(state.provider) ? settings.endpoints : settings.endpoints.slice(0, 1);
-      return visible.filter(e => e.protocol !== "google-nmt");
+      return visibleEndpoints(settings, state.provider).filter(e => e.protocol !== "google-nmt");
     };
     const endpoints = eligible(values);
     if (!endpoints.length) return;
@@ -211,7 +210,8 @@ export function createTranslationContextManager(deps: TranslationContextManagerD
         promptCacheKey: values.endpoints[0] === endpoints[0] ? deps.promptCacheKeys?.resolve(scopeKey).key : undefined,
         currentSettings: async () => {
           const current = await deps.loadConfig();
-          if (!current.translationContextEnabled || sameLanguage(current.userLanguage, current.agentLanguage)) return undefined;
+          if (!current.translationContextEnabled || current.userLanguage !== values.userLanguage ||
+              current.agentLanguage !== values.agentLanguage) return undefined;
           return { ...current, endpoints: eligible(current) };
         },
       });

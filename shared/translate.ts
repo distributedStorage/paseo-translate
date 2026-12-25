@@ -193,6 +193,21 @@ export const endpointSchema = service.refine(e => {
   return (!e.fastMode || caps.fast) && (!e.reasoningEffort || e.reasoningEffort === "default" || caps.reasoning);
 });
 
+// A partially filled v1 form must stay editable without becoming a live service.
+// Never infer a destination or send its credential to a guessed address.
+export function incompleteEndpoint(e: TranslationEndpoint): boolean {
+  return e.protocol !== "google-nmt" && (!e.model || !/^https?:\/\//i.test(e.baseUrl));
+}
+const savedEndpoint = endpointSchema.or(service.extend({
+  baseUrl: z.string().trim(), model: z.string().trim(),
+  protocol: z.enum(["responses", "chat-completions"]),
+}).refine(incompleteEndpoint));
+
+export function visibleEndpoints(values: TranslateSettingsValues, provider?: string): TranslationEndpoint[] {
+  const visible = isTranslateProvider(provider) ? values.endpoints : values.endpoints.slice(0, 1);
+  return visible.filter(e => !incompleteEndpoint(e));
+}
+
 /** Paseo runs this once before persisting v2. All live code uses one ordered list. */
 export function migrateSettings(values: unknown, fromVersion: number) {
   if (fromVersion !== 1) throw new Error("Unsupported translation settings version");
@@ -208,7 +223,8 @@ export function migrateSettings(values: unknown, fromVersion: number) {
     primaryPosition: z.number().int().min(0).max(MAX_ENDPOINTS - 1).default(0),
   }).passthrough().parse(values);
   const endpoints = [...fallbackEndpoints];
-  if (endpointBaseUrl || endpointModel || endpointApiKey) {
+  const hasOriginal = !!(endpointBaseUrl || endpointModel || endpointApiKey);
+  if (hasOriginal) {
     const original: TranslationEndpoint = { protocol: endpointProtocol, baseUrl: endpointBaseUrl,
       model: endpointModel, apiKey: endpointApiKey };
     if (endpointFastMode && endpointCapabilities(original).fast) original.fastMode = true;
@@ -216,7 +232,7 @@ export function migrateSettings(values: unknown, fromVersion: number) {
     endpoints.splice(primaryPosition, 0, original);
   }
   // Never silently redirect opted-in native timelines to a different host.
-  if (fallbackEndpoints.length && primaryPosition > 0 && rest.translateAllTimelines) rest.translateAllTimelines = false;
+  if (fallbackEndpoints.length && (!hasOriginal || primaryPosition > 0) && rest.translateAllTimelines) rest.translateAllTimelines = false;
   return { ...rest, endpoints };
 }
 
@@ -227,7 +243,7 @@ export const translateSettings = defineSettings({
   migrate: migrateSettings,
   schema: z.object({
     // Empty is the initial state before the user configures any service.
-    endpoints: z.array(endpointSchema).max(MAX_ENDPOINTS).default([]),
+    endpoints: z.array(savedEndpoint).max(MAX_ENDPOINTS).default([]),
     /**
      * Custom system prompt for the translation model, replacing the built-in
      * one; empty string uses the built-in default (which then keeps
@@ -317,7 +333,7 @@ export type TranslateSettingsValues = z.output<typeof translateSettings.schema>;
 
 /** Throws a user-actionable error when required settings have not been filled in. */
 export function assertConfigured(values: TranslateSettingsValues): void {
-  if (!values.endpoints.length && !sameLanguage(values.userLanguage, values.agentLanguage)) {
+  if (!values.endpoints.some(e => !incompleteEndpoint(e)) && !sameLanguage(values.userLanguage, values.agentLanguage)) {
     throw new Error("Translate plugin is not configured yet. Add a translation service in Translate settings.");
   }
 }

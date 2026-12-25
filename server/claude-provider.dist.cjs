@@ -48552,6 +48552,18 @@ var endpointSchema = service.refine((e) => {
   const caps = endpointCapabilities(e);
   return (!e.fastMode || caps.fast) && (!e.reasoningEffort || e.reasoningEffort === "default" || caps.reasoning);
 });
+function incompleteEndpoint(e) {
+  return e.protocol !== "google-nmt" && (!e.model || !/^https?:\/\//i.test(e.baseUrl));
+}
+var savedEndpoint = endpointSchema.or(service.extend({
+  baseUrl: external_exports.string().trim(),
+  model: external_exports.string().trim(),
+  protocol: external_exports.enum(["responses", "chat-completions"])
+}).refine(incompleteEndpoint));
+function visibleEndpoints(values, provider) {
+  const visible = isTranslateProvider(provider) ? values.endpoints : values.endpoints.slice(0, 1);
+  return visible.filter((e) => !incompleteEndpoint(e));
+}
 function migrateSettings(values, fromVersion) {
   if (fromVersion !== 1) throw new Error("Unsupported translation settings version");
   const {
@@ -48575,7 +48587,8 @@ function migrateSettings(values, fromVersion) {
     primaryPosition: external_exports.number().int().min(0).max(MAX_ENDPOINTS - 1).default(0)
   }).passthrough().parse(values);
   const endpoints = [...fallbackEndpoints];
-  if (endpointBaseUrl || endpointModel || endpointApiKey) {
+  const hasOriginal = !!(endpointBaseUrl || endpointModel || endpointApiKey);
+  if (hasOriginal) {
     const original = {
       protocol: endpointProtocol,
       baseUrl: endpointBaseUrl,
@@ -48586,7 +48599,7 @@ function migrateSettings(values, fromVersion) {
     if (translationReasoningEffort) original.reasoningEffort = translationReasoningEffort;
     endpoints.splice(primaryPosition, 0, original);
   }
-  if (fallbackEndpoints.length && primaryPosition > 0 && rest.translateAllTimelines) rest.translateAllTimelines = false;
+  if (fallbackEndpoints.length && (!hasOriginal || primaryPosition > 0) && rest.translateAllTimelines) rest.translateAllTimelines = false;
   return { ...rest, endpoints };
 }
 var translateSettings = (0, import_plugin.defineSettings)({
@@ -48596,7 +48609,7 @@ var translateSettings = (0, import_plugin.defineSettings)({
   migrate: migrateSettings,
   schema: external_exports.object({
     // Empty is the initial state before the user configures any service.
-    endpoints: external_exports.array(endpointSchema).max(MAX_ENDPOINTS).default([]),
+    endpoints: external_exports.array(savedEndpoint).max(MAX_ENDPOINTS).default([]),
     /**
      * Custom system prompt for the translation model, replacing the built-in
      * one; empty string uses the built-in default (which then keeps
@@ -48766,6 +48779,9 @@ var DATA_URI_IMAGE_PATTERN = /!\[[^\]]*\]\(data:[^)]*\)/g;
 function isDataUriImageOnlyText(text) {
   if (text.trim().length === 0) return false;
   return text.replace(DATA_URI_IMAGE_PATTERN, "").trim().length === 0;
+}
+function displayTranslationDirectionEnabled(values, direction) {
+  return direction === "user-to-agent" ? values.translatePrompts : values.translateResponses;
 }
 function resolveLanguagePair(values, direction) {
   return direction === "user-to-agent" ? { source: values.userLanguage, target: values.agentLanguage } : { source: values.agentLanguage, target: values.userLanguage };
@@ -49557,10 +49573,11 @@ function createTranslator(deps) {
   const upstream = upstreamGateFor(deps);
   function scopedSettings(values, key) {
     const provider = deps.providerFor?.(key);
-    if (!isTranslateProvider(provider)) {
-      return { ...values, endpoints: values.endpoints.slice(0, 1), claudePromptTranslationOptIn: false };
-    }
-    return provider !== TRANSLATE_CLAUDE_PROVIDER_ID && values.claudePromptTranslationOptIn ? { ...values, claudePromptTranslationOptIn: false } : values;
+    return {
+      ...values,
+      endpoints: visibleEndpoints(values, provider),
+      claudePromptTranslationOptIn: provider === TRANSLATE_CLAUDE_PROVIDER_ID && values.claudePromptTranslationOptIn
+    };
   }
   const claudePrefix = (id2) => deps.originalNamespace ?? (deps.providerFor?.(id2) === TRANSLATE_CLAUDE_PROVIDER_ID ? "claude:" : "");
   function readCached(key, values, endpoint) {
@@ -49666,7 +49683,13 @@ function createTranslator(deps) {
       timeoutMs: values.translationTimeoutMs,
       promptCacheKey,
       fetchFn: deps.fetchFn,
-      currentSettings: async () => scopedSettings(await deps.loadConfig(), contextKey),
+      currentSettings: async () => {
+        const current = scopedSettings(await deps.loadConfig(), contextKey);
+        if (current.userLanguage !== values.userLanguage || current.agentLanguage !== values.agentLanguage || displayTranslationDirectionEnabled(values, direction) && !displayTranslationDirectionEnabled(current, direction)) {
+          return void 0;
+        }
+        return current;
+      },
       source: { texts: [text], pair },
       onSuccess: (endpoint) => {
         source.endpoint = endpoint;
@@ -49697,6 +49720,7 @@ ${snapshot.memory}` : systemPrompt;
       client,
       prefixMessages: messages,
       systemPrompt,
+      batchPrompt: () => resolveTranslationBatchSystemPrompt(values, pair),
       userContent,
       requestContent: translationRequestMessage(userContent, pair),
       timeoutMs: values.translationTimeoutMs,
@@ -49866,9 +49890,8 @@ ${snapshot.memory}` : prepared.systemPrompt;
     const first = packPrepared[0];
     if (first === void 0) throw new Error("Invariant: empty translation pack");
     const nonce = pickBatchNonce(packTexts);
-    const values = await deps.loadConfig();
-    const pair = resolveLanguagePair(values, direction);
-    const batchPrompt = resolveTranslationBatchSystemPrompt(values, pair);
+    const pair = { source: first.key.source, target: first.key.target };
+    const batchPrompt = first.batchPrompt();
     const prefix = requestMessagesAtExecution(first).slice(0, -1);
     const system = prefix[0];
     const withBatchSystem = system !== void 0 && system.role === "system" ? [
@@ -49951,7 +49974,7 @@ ${snapshot.memory}` : prepared.systemPrompt;
       const scope = promptDisplayScope(values, options?.contextKey);
       const prose = fragments.filter((fragment) => !isSerializedAttachment(fragment.original));
       const variants = prose.length === fragments.length ? [fragments] : [fragments, prose];
-      for (const variant of variants) {
+      variantsLoop: for (const variant of variants) {
         const original = variant.map((fragment) => fragment.original).join("\n").trim();
         const translated = variant.map((fragment) => fragment.translated).join("\n").trim();
         const parts = promptTranslationParts(original);
@@ -49965,7 +49988,8 @@ ${snapshot.memory}` : prepared.systemPrompt;
           const result = fragment.translated.slice(part.prefix.length);
           const producer = values.endpoints.find((e) => readCached(key, values, e) === result);
           if (producer) providers.add(serviceId(producer));
-          else if (cache.get(hiddenKey(key)) === result) providers.add("hidden");
+          else if (values.claudePromptTranslationOptIn && cache.get(hiddenKey(key)) === result) providers.add("hidden");
+          else if (!options?.fromTranscript) continue variantsLoop;
         }
         const namespace = claudePrefix(options?.contextKey);
         const write = (key) => {
@@ -54078,7 +54102,7 @@ async function buildReplayRestore(context, contextKey) {
   try {
     const values = await context.loadValues();
     if (values.translatePrompts) {
-      rememberRootMessage = (fragments) => context.translator.rememberPromptDisplay(fragments, { contextKey });
+      rememberRootMessage = (fragments) => context.translator.rememberPromptDisplay(fragments, { contextKey, fromTranscript: true });
       restoreCachedBackTranslation = async (block) => {
         if (block.trim().length === 0 || isSerializedAttachment(block)) return void 0;
         if (block.length > TRANSLATION_TEXT_LIMIT) return void 0;

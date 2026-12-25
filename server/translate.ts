@@ -32,6 +32,7 @@ import {
   TRANSLATE_CLAUDE_PROVIDER_ID,
   displayTranslationDirectionEnabled,
   isTranslateProvider,
+  visibleEndpoints,
   sameLanguage,
   type TranslationEndpoint,
   resolveLanguagePair,
@@ -149,7 +150,7 @@ export interface TranslateCallOptions {
 }
 
 export interface Translator {
-  rememberPromptDisplay(fragments: readonly PromptTranslationFragment[], options?: TranslateCallOptions): Promise<void>;
+  rememberPromptDisplay(fragments: readonly PromptTranslationFragment[], options?: TranslateCallOptions & { fromTranscript?: boolean }): Promise<void>;
   restorePromptDisplay(text: string, options?: TranslateCallOptions): Promise<string | undefined>;
   /** Uses the normal translation cache key; a miss never calls the endpoint. */
   getCachedTranslation(
@@ -346,11 +347,11 @@ export function createTranslator(deps: TranslatorDeps): Translator {
   const upstream = upstreamGateFor(deps);
   function scopedSettings(values: TranslateSettingsValues, key?: string): TranslateSettingsValues {
     const provider = deps.providerFor?.(key);
-    if (!isTranslateProvider(provider)) {
-      return { ...values, endpoints: values.endpoints.slice(0, 1), claudePromptTranslationOptIn: false };
-    }
-    return provider !== TRANSLATE_CLAUDE_PROVIDER_ID && values.claudePromptTranslationOptIn
-      ? { ...values, claudePromptTranslationOptIn: false } : values;
+    return {
+      ...values,
+      endpoints: visibleEndpoints(values, provider),
+      claudePromptTranslationOptIn: provider === TRANSLATE_CLAUDE_PROVIDER_ID && values.claudePromptTranslationOptIn,
+    };
   }
 
   const claudePrefix = (id?: string) => deps.originalNamespace ?? (deps.providerFor?.(id) === TRANSLATE_CLAUDE_PROVIDER_ID ? "claude:" : "");
@@ -412,6 +413,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     client: LlmClient;
     prefixMessages: ChatMessage[];
     systemPrompt: string;
+    batchPrompt: () => string;
     /** Bare wrapped source, recorded as the context turn's user side. */
     userContent: string;
     /** Framed final user message actually sent (see translationRequestMessage). */
@@ -525,7 +527,14 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       timeoutMs: values.translationTimeoutMs,
       promptCacheKey,
       fetchFn: deps.fetchFn,
-      currentSettings: async () => scopedSettings(await deps.loadConfig(), contextKey),
+      currentSettings: async () => {
+        const current = scopedSettings(await deps.loadConfig(), contextKey);
+        if (current.userLanguage !== values.userLanguage || current.agentLanguage !== values.agentLanguage ||
+            (displayTranslationDirectionEnabled(values, direction) && !displayTranslationDirectionEnabled(current, direction))) {
+          return undefined;
+        }
+        return current;
+      },
       source: { texts: [text], pair },
       onSuccess: endpoint => { source.endpoint = endpoint; },
     });
@@ -556,6 +565,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       client,
       prefixMessages: messages,
       systemPrompt,
+      batchPrompt: () => resolveTranslationBatchSystemPrompt(values, pair),
       userContent,
       requestContent: translationRequestMessage(userContent, pair),
       timeoutMs: values.translationTimeoutMs,
@@ -797,9 +807,8 @@ export function createTranslator(deps: TranslatorDeps): Translator {
     const first = packPrepared[0];
     if (first === undefined) throw new Error("Invariant: empty translation pack");
     const nonce = pickBatchNonce(packTexts);
-    const values = await deps.loadConfig();
-    const pair = resolveLanguagePair(values, direction);
-    const batchPrompt = resolveTranslationBatchSystemPrompt(values, pair);
+    const pair = { source: first.key.source, target: first.key.target };
+    const batchPrompt = first.batchPrompt();
     const prefix = requestMessagesAtExecution(first).slice(0, -1);
     const system = prefix[0];
     const withBatchSystem: ChatMessage[] =
@@ -906,7 +915,7 @@ export function createTranslator(deps: TranslatorDeps): Translator {
       // Live rows may omit attachment JSON that replayed rows retain.
       const prose = fragments.filter((fragment) => !isSerializedAttachment(fragment.original));
       const variants = prose.length === fragments.length ? [fragments] : [fragments, prose];
-      for (const variant of variants) {
+      variantsLoop: for (const variant of variants) {
         const original = variant.map((fragment) => fragment.original).join("\n").trim();
         const translated = variant.map((fragment) => fragment.translated).join("\n").trim();
         const parts = promptTranslationParts(original);
@@ -922,7 +931,10 @@ export function createTranslator(deps: TranslatorDeps): Translator {
           const result = fragment.translated.slice(part.prefix.length);
           const producer = values.endpoints.find(e => readCached(key, values, e) === result);
           if (producer) providers.add(serviceId(producer));
-          else if (cache.get(hiddenKey(key)) === result) providers.add("hidden");
+          else if (values.claudePromptTranslationOptIn && cache.get(hiddenKey(key)) === result) providers.add("hidden");
+          // Never persist a live translation whose producer was evicted or revoked.
+          // Transcript replay already has the original agent text.
+          else if (!options?.fromTranscript) continue variantsLoop;
         }
         const namespace = claudePrefix(options?.contextKey);
         const write = (key: TranslationKey) => {

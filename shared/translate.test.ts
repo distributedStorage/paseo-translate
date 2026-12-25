@@ -15,6 +15,8 @@ import {
   displayTranslationDirectionEnabled,
   knownAcpCommand,
   migrateSettings,
+  endpointSchema,
+  visibleEndpoints,
   GOOGLE_NMT_URL,
   sameLanguage,
   omitTranslationBridgeEnv,
@@ -96,7 +98,7 @@ describe("translate settings schema", () => {
     expect(() => assertConfigured({ ...configured, endpoints: [] })).toThrow(/not configured/);
     expect(() => assertConfigured({ ...configured, endpoints: [], agentLanguage: "EN" })).not.toThrow();
     for (const change of [{ baseUrl: "" }, { model: "" }]) {
-      expect(translateSettings.schema.safeParse({ endpoints: [{ ...configured.endpoints[0], ...change }] }).success).toBe(false);
+      expect(endpointSchema.safeParse({ ...configured.endpoints[0], ...change }).success).toBe(false);
     }
     // The inner agent command is only required by the ACP provider; the
     // direct Claude provider works without it.
@@ -570,7 +572,9 @@ describe("one ordered list of services", () => {
   });
   it("supports Google as the only service and does not silently drop a partially configured key", () => {
     expect(translateSettings.schema.parse(migrateSettings({ fallbackEndpoints: [google] }, 1)).endpoints).toEqual([google]);
-    expect(translateSettings.schema.safeParse(migrateSettings({ endpointApiKey: "private" }, 1)).success).toBe(false);
+    const missing = translateSettings.schema.parse(migrateSettings({ endpointApiKey: "private" }, 1));
+    expect(missing.endpoints[0].apiKey).toBe("private");
+    expect(() => assertConfigured(missing)).toThrow("not configured");
     expect(translateSettings.schema.safeParse({ endpoints: Array(6).fill(google) }).success).toBe(false);
     for (const change of [{ fastMode: true }, { reasoningEffort: "high" }]) {
       expect(translateSettings.schema.safeParse({ endpoints: [{ ...google, ...change }] }).success).toBe(false);
@@ -584,4 +588,16 @@ describe("one ordered list of services", () => {
       expect(sameLanguage(a,b)).toBe(false);
     }
   });
+});
+
+it("keeps a scheme-less v1 row repairable but never sends native text to the next service", () => {
+  const v1 = { endpointBaseUrl: "example.org", endpointApiKey: "secret", endpointModel: "test",
+    fallbackEndpoints: configured.endpoints, translateAllTimelines: true };
+  const v2 = translateSettings.schema.parse(migrateSettings(v1, 1));
+  expect(v2.endpoints[0]).toMatchObject({ baseUrl: "example.org", apiKey: "secret" });
+  expect(visibleEndpoints(v2, "translate-claude")).toEqual(configured.endpoints);
+  expect(visibleEndpoints(v2, "codex")).toEqual([]);
+  expect(visibleEndpoints(v2, undefined)).toEqual([]);
+  const empty = translateSettings.schema.parse(migrateSettings({ fallbackEndpoints: configured.endpoints, translateAllTimelines: true }, 1));
+  expect(empty.translateAllTimelines).toBe(false);
 });
