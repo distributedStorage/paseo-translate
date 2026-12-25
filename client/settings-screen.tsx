@@ -656,7 +656,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
               disabled={settings.saving}
               onValueChange={value => {
                 if (value === "nmt") editFallback(row, { model: "nmt" });
-                else if (row.model === "nmt") editFallback(row, { model: translationLlmModel("") });
+                else if (row.model === "nmt") editFallback(row, { model: row.lastLlmModel ?? translationLlmModel("") });
               }}
             />
           )}
@@ -675,7 +675,9 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
             <SettingsInput
               ref={errorTarget === "url" ? invalidField : undefined}
               label={t("endpointUrl")}
-              hint={isChat ? "Google AI Studio · https://generativelanguage.googleapis.com/v1beta/openai/" : t("endpointUrlHint")}
+              hint={isChat
+                ? `${t("endpointUrlHint")}\nGoogle AI Studio · https://generativelanguage.googleapis.com/v1beta/openai/`
+                : t("endpointUrlHint")}
               initialValue={row?.baseUrl ?? active.endpointBaseUrl}
               onChangeText={row ? baseUrl => editFallback(row, { baseUrl }) : changeBaseUrl}
               disabled={settings.saving}

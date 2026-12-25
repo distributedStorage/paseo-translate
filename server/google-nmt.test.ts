@@ -211,3 +211,16 @@ it("routes a quota failure to Translation LLM, accepts a short name and separate
     return body.model;
   })).toEqual(["nmt", resource, "nmt"]);
 });
+
+it("counts Unicode code points across a Translation LLM chunk without reducing NMT capacity", async () => {
+  const fetchFn = vi.fn<typeof fetch>(async (_, init) => answer(JSON.parse(String(init?.body)).q));
+  const llm = { ...backup, model: resource };
+  const edge = "a".repeat(29_999) + "😀";
+  const request = (texts: string[]) => translateGoogle({ texts, pair }, llm, Date.now() + 5000, undefined, fetchFn);
+  await expect(request([edge + "x"])).rejects.toThrow("limit");
+  expect(fetchFn).not.toHaveBeenCalled();
+  await expect(request([edge, "next"])).resolves.toEqual([edge, "next"]);
+  expect(fetchFn).toHaveBeenCalledTimes(2);
+  await expect(run([edge + "x"], fetchFn)).resolves.toEqual([edge + "x"]);
+  expect(fetchFn).toHaveBeenCalledTimes(3);
+});

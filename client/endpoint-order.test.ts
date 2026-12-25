@@ -62,6 +62,9 @@ it("keeps the Google key across model changes but ignores stale project edits", 
   expect(endpointLabel(restored, "", "")).toBe("Google Translation LLM");
   const nmt = editRow(restored, restored, { model: "nmt" });
   expect(editRow(nmt, restored, { model: llm.model })).toEqual(nmt);
+  expect(nmt.lastLlmModel).toBe(llm.model);
+  const reopened = editRow(nmt, nmt, { model: nmt.lastLlmModel! });
+  expect(editRow(reopened, restored, { model: translationLlmModel("old-project") })).toEqual(reopened);
   expect(saveOrder([null, nmt]).fallbackEndpoints).toEqual([b]);
   expect(editRow(restored, restored, { protocol: "chat-completions" }).apiKey).toBe("");
 });

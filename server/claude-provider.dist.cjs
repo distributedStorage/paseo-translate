@@ -33627,7 +33627,8 @@ function buildChatBody(config2, messages, stream) {
     // the determinism nudge beats failing the turn.
     stream,
     ...config2.reasoningEffort !== void 0 && config2.reasoningEffort.length > 0 && config2.reasoningEffort !== "default" ? { reasoning_effort: config2.reasoningEffort } : {},
-    ...config2.promptCacheKey !== void 0 && config2.promptCacheKey.length > 0 ? { prompt_cache_key: config2.promptCacheKey } : {}
+    // The Gemini Chat Completions endpoint rejects this optional field with HTTP 400.
+    ...config2.promptCacheKey && new URL(config2.baseUrl).hostname !== "generativelanguage.googleapis.com" ? { prompt_cache_key: config2.promptCacheKey } : {}
   };
 }
 function buildResponsesBody(config2, messages, stream) {
@@ -48770,7 +48771,7 @@ function resolveTranslationBatchSystemPrompt(settings, pair) {
 
 // server/google-nmt.ts
 var literal2 = /\x60+[^\x60\r\n]*\x60+|https?:\/\/[^\s)\]]+|!?\[[^\[\]]*\]\([^()]*\)|(?:\b[\w.-]{1,256})?\/[\w.\/-]+|--[\w-]+|\b[a-zA-Z0-9]+(?:[_.][a-zA-Z0-9]+)+\b|\b[a-z]+[A-Z]\w*\b|\*\*|~~|__|\|/g;
-function plan(texts, batch) {
+function plan(texts, batch, maxChars) {
   const queries = [];
   const used = new Set(texts.flatMap((text) => text.match(/__PT[0-9]+_/g) ?? []));
   let id2 = 0;
@@ -48797,7 +48798,7 @@ function plan(texts, batch) {
       const originals = [];
       const masked = body.replace(literal2, (part) => prefix + (originals.push(part) - 1) + "__");
       if (!/[\p{L}]/u.test(masked.replace(token, ""))) return () => line;
-      if (Buffer.byteLength(JSON.stringify(masked)) >= 94e3) {
+      if (Buffer.byteLength(JSON.stringify(masked)) >= 94e3 || masked.length > maxChars && Array.from(masked).length > maxChars) {
         const error51 = new InvalidCompletionError("Line exceeds the Google Cloud Translation request limit");
         if (!batch) throw error51;
         return () => {
@@ -48844,18 +48845,23 @@ async function translateGoogle(input, { apiKey, model }, deadline, signal, fetch
   const target = nmtLanguage(input.pair.target);
   if (!source || !target || source === target || !apiKey || !validGoogleModel(model)) throw new InvalidCompletionError("Invalid Google Cloud Translation settings");
   if (signal?.aborted) throw new LlmRequestCanceledError();
-  const { queries, restore } = plan(input.texts, !!input.batch);
+  const maxChars = model === "nmt" ? Infinity : 3e4;
+  const { queries, restore } = plan(input.texts, !!input.batch, maxChars);
   const base = { source, target, model, format: "text" };
   const chunks = [];
   let bytes = 0;
+  let chars = 0;
   for (const text of queries) {
     const size = Buffer.byteLength(JSON.stringify(text)) + 1;
-    if (!chunks.length || chunks[chunks.length - 1].length === 128 || bytes + size > 94e3) {
+    const count = model === "nmt" ? 0 : Array.from(text).length;
+    if (!chunks.length || chunks[chunks.length - 1].length === 128 || bytes + size > 94e3 || chars + count > maxChars) {
       chunks.push([]);
       bytes = 0;
+      chars = 0;
     }
     chunks[chunks.length - 1].push(text);
     bytes += size;
+    chars += count;
   }
   const answers = [];
   let failure;

@@ -1,7 +1,7 @@
 import { GOOGLE_NMT_URL, isNmtPair, validGoogleModel, translateSettings, type TranslateSettingsValues } from "../shared/translate";
 
 export type FallbackEndpoint = NonNullable<TranslateSettingsValues["fallbackEndpoints"]>[number];
-export type FallbackDraft = FallbackEndpoint & { rowId: number; keyVersion: number };
+export type FallbackDraft = FallbackEndpoint & { rowId: number; keyVersion: number; lastLlmModel?: string };
 type Order = (FallbackDraft | null)[];
 
 // null represents the existing endpoint. Never copy its credentials to another row.
@@ -21,7 +21,7 @@ export function moveRow(rows: Order, from: number, to: number): Order {
 export function saveOrder(rows: Order) {
   return {
     primaryPosition: rows.indexOf(null),
-    fallbackEndpoints: rows.filter(row => row !== null).map(({ rowId, keyVersion, ...endpoint }) => endpoint),
+    fallbackEndpoints: rows.filter(row => row !== null).map(({ rowId, keyVersion, lastLlmModel, ...endpoint }) => endpoint),
   };
 }
 
@@ -44,13 +44,19 @@ export function editRow(entry: FallbackDraft, rendered: FallbackDraft, changes: 
   if (entry.rowId !== rendered.rowId || entry.protocol !== rendered.protocol) return entry;
   // Ignore a late project edit after the user switched back to NMT.
   if (entry.protocol === "google-nmt" && changes.model !== undefined &&
-      (entry.model === "nmt") !== (rendered.model === "nmt")) return entry;
+      entry.keyVersion !== rendered.keyVersion) return entry;
   if (changes.apiKey !== undefined &&
       (entry.keyVersion !== rendered.keyVersion || entry.baseUrl !== rendered.baseUrl)) return entry;
   const next = { ...entry, ...changes };
   const isNmt = next.protocol === "google-nmt";
   const changedService = (entry.protocol === "google-nmt") !== isNmt;
+  if (isNmt && !changedService && (entry.model === "nmt") !== (next.model === "nmt")) {
+    // Invalidate events from the previous editor even on LLM → NMT → LLM.
+    next.keyVersion++;
+    if (next.model === "nmt") next.lastLlmModel = entry.model;
+  }
   if (changedService) {
+    delete next.lastLlmModel;
     next.baseUrl = isNmt ? GOOGLE_NMT_URL : "";
     next.model = isNmt ? "nmt" : "";
   }
