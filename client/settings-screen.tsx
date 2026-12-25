@@ -577,7 +577,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
             />
           </SettingsCard>
         )}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+        <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           {rows.map((entry, rank) => {
             const selected = rank === index;
             const label = endpointLabel(entry, active.endpointBaseUrl, t("newEndpoint"));
@@ -585,6 +585,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
               <Pressable
                 key={entry?.rowId ?? "original"}
                 accessibilityRole="tab"
+                accessibilityLabel={hasOrder ? [rank + 1, label, errors[rank] && t(errors[rank]!)].filter(Boolean).join(" ") : label}
                 aria-selected={selected}
                 accessibilityState={{ selected }}
                 disabled={settings.saving}
@@ -707,7 +708,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
             <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{t(selectedError)}</Text>
           )}
         </SettingsCard>
-        <SettingsCard key={`timeout-${formKey}`}>
+        <SettingsCard key={`timeout-${formKey}-${active.revision}`}>
           <SettingsInput
             label={t("translationTimeout")}
             hint={t("translationTimeoutHint")}

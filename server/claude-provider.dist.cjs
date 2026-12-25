@@ -48927,7 +48927,10 @@ function createTranslationClient(primary, backups, options) {
     for (let index = start; index < endpoints.length; index++) {
       const endpoint = endpoints[index];
       if (request?.signal?.aborted) throw new LlmRequestCanceledError();
-      if (endpoint !== primary && !await stillEnabled(endpoint)) continue;
+      if (endpoint !== primary && !await stillEnabled(endpoint)) {
+        if (index === endpoints.length - 1) throw exhausted("settings changed");
+        continue;
+      }
       if (deadline <= Date.now()) break;
       const timeoutMs = index === 0 ? primary.timeoutMs : Math.max(1, Math.min(primary.timeoutMs, Math.floor((deadline - Date.now()) / (endpoints.length - index))));
       const attempt = { ...request, deadline: Math.min(deadline, Date.now() + timeoutMs) };
@@ -48975,7 +48978,10 @@ function createTranslationClient(primary, backups, options) {
           }, attempt));
         } catch (error51) {
           if (!(error51 instanceof StreamRefusedError) || emitted) throw error51;
-          if (endpoint !== primary && !await stillEnabled(endpoint)) continue;
+          if (endpoint !== primary && !await stillEnabled(endpoint)) {
+            if (index === endpoints.length - 1) throw exhausted("settings changed");
+            continue;
+          }
           return success2(await client.complete(messages, attempt));
         }
       } catch (error51) {

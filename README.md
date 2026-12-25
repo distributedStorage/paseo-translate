@@ -200,7 +200,7 @@ Then open the plugin's **Translate** settings screen in the app and configure:
   gain access to the additional services. The separate hidden Claude prompt
   setting is still opt-in and Claude-only.
 
-  For English and Simplified Chinese, choose **Google Cloud Translation (NMT)**
+  For English and Simplified Chinese, choose **Google NMT**
   and supply a Cloud Translation Basic API key. This sends plain text to Google's
   fixed v2 endpoint, without the conversation, glossary or translation prompt.
   It preserves line breaks and protects common Markdown and code spans. It is

@@ -67,7 +67,7 @@ describe("agent translation order", () => {
       return new Response("", { status: 429 });
     });
     const tr = createTranslator({ loadConfig: async () => values, fetchFn, providerFor: () => "translate-codex" });
-    await expect(tr.translate("Try once", "agent-to-user")).rejects.toThrow();
+    await expect(tr.translate("Try once", "agent-to-user")).rejects.toThrow("settings changed");
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
@@ -85,4 +85,15 @@ describe("agent translation order", () => {
     expect(fetchFn.mock.calls.map(([url]) => url)).toEqual(
       [extra, provider === "translate-claude" ? extra : original].map(s => s + "/chat/completions"));
   });
+});
+
+it("does not resend a refused stream to an endpoint after it was removed", async () => {
+  const values = { ...settings(), primaryPosition: 1 };
+  const fetchFn = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+    values.fallbackEndpoints = [];
+    return new Response("stream not supported", { status: 400 });
+  }).mockResolvedValueOnce(translated());
+  const tr = createTranslator({ loadConfig: async () => values, fetchFn, providerFor: () => "translate-acp" });
+  await expect(tr.translateStream("Review", "agent-to-user", () => {})).resolves.toBe("translated");
+  expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([extra, original].map(s => s + "/chat/completions"));
 });

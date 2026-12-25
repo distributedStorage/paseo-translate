@@ -58,7 +58,10 @@ export function createTranslationClient(
       const endpoint = endpoints[index];
       if (request?.signal?.aborted) throw new LlmRequestCanceledError();
       // A queued call or a later hop must respect a scope change or a removed key.
-      if (endpoint !== primary && !(await stillEnabled(endpoint))) continue;
+      if (endpoint !== primary && !(await stillEnabled(endpoint))) {
+        if (index === endpoints.length - 1) throw exhausted("settings changed");
+        continue;
+      }
       // Preserve a healthy primary's normal timeout regardless of list length.
       if (deadline <= Date.now()) break;
       const timeoutMs = index === 0 ? primary.timeoutMs
@@ -107,7 +110,10 @@ export function createTranslationClient(
           }, attempt));
         } catch (error) {
           if (!(error instanceof StreamRefusedError) || emitted) throw error;
-          if (endpoint !== primary && !(await stillEnabled(endpoint))) continue;
+          if (endpoint !== primary && !(await stillEnabled(endpoint))) {
+            if (index === endpoints.length - 1) throw exhausted("settings changed");
+            continue;
+          }
           // Retry just this endpoint without streaming, never the whole list.
           return success(await client.complete(messages, attempt));
         }
