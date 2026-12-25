@@ -166,7 +166,7 @@ const service = z.object({
   baseUrl: z.string().trim().url().refine(raw => {
     try {
       const url = new URL(raw);
-      return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password && !/[?#]/.test(raw);
+      return /^https?:\/\//i.test(raw) && !url.username && !url.password && !/[?#@\\]/.test(raw);
     } catch { return false; }
   }),
   apiKey: z.string().trim(),
@@ -199,7 +199,10 @@ export function incompleteEndpoint(e: TranslationEndpoint): boolean {
   return e.protocol !== "google-nmt" && (!e.model || !/^https?:\/\//i.test(e.baseUrl));
 }
 const savedEndpoint = endpointSchema.or(service.extend({
-  baseUrl: z.string().trim(), model: z.string().trim(),
+  // Only a blank or bare host/path may bypass full URL parsing. A missing
+  // model must never make credentials or a malformed scheme acceptable.
+  baseUrl: service.shape.baseUrl.or(z.string().trim().regex(/^([a-z0-9._-]+(:[0-9]+)?(\/[a-z0-9._~/-]*)?)?$/i)),
+  model: z.string().trim(),
   protocol: z.enum(["responses", "chat-completions"]),
 }).refine(incompleteEndpoint));
 

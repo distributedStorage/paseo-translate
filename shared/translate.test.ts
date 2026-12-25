@@ -601,3 +601,9 @@ it("keeps a scheme-less v1 row repairable but never sends native text to the nex
   const empty = translateSettings.schema.parse(migrateSettings({ fallbackEndpoints: configured.endpoints, translateAllTimelines: true }, 1));
   expect(empty.translateAllTimelines).toBe(false);
 });
+
+it.each(["https://user:pass@demo.invalid/v1", "user:pass@demo.invalid", "https:/bad", "file:///tmp", "host?key=secret", "host#secret"])(
+  "does not relax URL safety for an incomplete saved service (%s)", endpointBaseUrl => {
+    const migrated = migrateSettings({ endpointBaseUrl, endpointApiKey: "secret", endpointModel: "" }, 1);
+    expect(translateSettings.schema.safeParse(migrated).success).toBe(false);
+  });

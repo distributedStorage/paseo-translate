@@ -48526,7 +48526,7 @@ var service = external_exports.object({
   baseUrl: external_exports.string().trim().url().refine((raw) => {
     try {
       const url2 = new URL(raw);
-      return ["https:", "http:"].includes(url2.protocol) && !url2.username && !url2.password && !/[?#]/.test(raw);
+      return /^https?:\/\//i.test(raw) && !url2.username && !url2.password && !/[?#@\\]/.test(raw);
     } catch {
       return false;
     }
@@ -48556,7 +48556,9 @@ function incompleteEndpoint(e) {
   return e.protocol !== "google-nmt" && (!e.model || !/^https?:\/\//i.test(e.baseUrl));
 }
 var savedEndpoint = endpointSchema.or(service.extend({
-  baseUrl: external_exports.string().trim(),
+  // Only a blank or bare host/path may bypass full URL parsing. A missing
+  // model must never make credentials or a malformed scheme acceptable.
+  baseUrl: service.shape.baseUrl.or(external_exports.string().trim().regex(/^([a-z0-9._-]+(:[0-9]+)?(\/[a-z0-9._~/-]*)?)?$/i)),
   model: external_exports.string().trim(),
   protocol: external_exports.enum(["responses", "chat-completions"])
 }).refine(incompleteEndpoint));
