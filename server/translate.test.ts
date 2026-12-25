@@ -615,6 +615,18 @@ describe("streaming translation jobs", () => {
     await expect(manager.poll({ jobId })).rejects.toThrow(/Unknown translation job/);
   });
 
+  it("promotes an existing slash-suffixed cache entry before the settings URL changes", async () => {
+    const config = { ...values, endpointBaseUrl: values.endpointBaseUrl + "/" };
+    const cacheStore = createMemoryTranslationCacheStore();
+    const old = JSON.parse(legacyCacheKeyFor("Hello", "user-to-agent"));
+    old.baseUrl = createHash("sha256").update(config.endpointBaseUrl).digest("hex");
+    cacheStore.set(JSON.stringify(old), "Hallo");
+    const tr = createTranslator({ loadConfig: async () => config, cacheStore });
+    expect(await tr.getCachedTranslation("Hello", "user-to-agent")).toBe("Hallo");
+    config.endpointBaseUrl = values.endpointBaseUrl;
+    expect(await tr.getCachedTranslation("Hello", "user-to-agent")).toBe("Hallo");
+  });
+
   it("serves cache hits without touching the endpoint", async () => {
     const calls: Array<{ stream: boolean }> = [];
     const cacheStore = createMemoryTranslationCacheStore();

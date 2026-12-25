@@ -188,9 +188,10 @@ Then open the plugin's **Translate** settings screen in the app and configure:
   current OpenAI API) or **Chat Completions** (`/v1/chat/completions`, the
   lowest common denominator). Switch if your gateway has no Responses route
 - **Agent translation order** — choose a numbered tab to edit a service.
-  Selecting a tab does not change the order. Set **Priority** to move the service
-  to a new position, then save. For example, select Google NMT and set it to
-  position 1 to try it first. You can add up to four services alongside the
+  Selecting a tab does not change the order. Added services can have a custom
+  display name. Clear it to restore the automatic service or hostname label.
+  Select a number under **Move to**, then save. For example, select Google NMT
+  and click **1** to try it first. You can add up to four services alongside the
   required original endpoint. The timeout applies to all services.
 
   **Upgrade note:** the order now applies to Translate (Claude Code), Translate
@@ -200,8 +201,10 @@ Then open the plugin's **Translate** settings screen in the app and configure:
   gain access to the additional services. The separate hidden Claude prompt
   setting is still opt-in and Claude-only.
 
-  For English ↔ Simplified Chinese, add **Google Cloud Translation** and
-  enter a Cloud Translation Basic API key. Choose **NMT** (the default, including
+  Add **Google Cloud Translation** and enter a Cloud Translation Basic API key.
+  Use [language codes supported by your model](https://docs.cloud.google.com/translate/docs/languages)
+  in the existing language fields, e.g. `ja` and `fr`. Google determines which
+  pairs are available. Choose **NMT** (the default, including
   existing Google NMT entries) or **Translation LLM**. For the latter, enter the
   Google Cloud project ID or project number, e.g. `sample-project`. The plugin
   builds the [Translation LLM resource name](https://docs.cloud.google.com/translate/docs/translation-llm)
