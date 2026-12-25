@@ -105,6 +105,18 @@ export const MAX_FALLBACK_ENDPOINTS = 4;
 
 export const GOOGLE_NMT_URL = "https://translation.googleapis.com/language/translate/v2";
 
+// Keep the persisted google-nmt protocol and model identity for existing installs.
+export function translationLlmModel(project: string): string {
+  return `projects/${project.trim()}/locations/us-central1/models/general/translation-llm`;
+}
+
+export function validGoogleModel(model: string): boolean {
+  if (model === "nmt") return true;
+  const project = model.split("/")[1] ?? "";
+  return /^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{1,20})$/.test(project) &&
+    model === translationLlmModel(project);
+}
+
 export function nmtLanguage(input: string): "en" | "zh-CN" | undefined {
   const name = input.trim().toLowerCase().replace(/_/g, "-");
   if (/^(en|en-us|en-gb|english|英文|英语)$/.test(name)) return "en";
@@ -133,7 +145,7 @@ const fallbackEndpoint = z.object({
   model: z.string().trim().min(1),
   protocol: z.enum(["responses", "chat-completions", "google-nmt"]),
 }).refine(e => e.protocol !== "google-nmt" ||
-  (e.model === "nmt" && e.baseUrl === GOOGLE_NMT_URL && !!e.apiKey));
+  (validGoogleModel(e.model) && e.baseUrl === GOOGLE_NMT_URL && !!e.apiKey));
 
 /**
  * Settings live on the host and survive plugin reloads. Every field has a

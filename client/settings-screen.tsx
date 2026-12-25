@@ -15,6 +15,7 @@ import {
 import {
   BUILT_IN_TRANSLATION_PROMPT_TEMPLATE,
   MAX_FALLBACK_ENDPOINTS,
+  translationLlmModel,
   resolveTranslationSystemPrompt,
   translateProvidersRpc,
   translateSettings,
@@ -491,16 +492,17 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
   ];
   const fallbackProtocols = [
     ...protocolOptions,
-    { label: "Google NMT", value: "google-nmt" as const },
+    { label: "Google Cloud Translation", value: "google-nmt" as const },
   ];
   const rows = active.endpointOrder;
   const index = Math.min(selectedIndex, rows.length - 1);
   const row = rows[index];
-  const isNmt = row?.protocol === "google-nmt";
+  const isGoogle = row?.protocol === "google-nmt";
   const selectedError = errors[index];
+  const isChat = (row?.protocol ?? active.endpointProtocol) === "chat-completions";
   const hasOrder = rows.length > 1;
-  const errorTarget = isNmt
-    ? (row.apiKey.trim() ? "language" : "key")
+  const errorTarget = isGoogle
+    ? (selectedError === "invalidProject" ? "project" : row.apiKey.trim() ? "language" : "key")
     : ((row?.baseUrl ?? active.endpointBaseUrl).trim() && !(row?.model ?? active.endpointModel).trim() ? "model" : "url");
   const move = (value: string) => {
     const target = Number(value);
@@ -633,7 +635,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
           )}
           <SettingsSelect
             label={t("endpointProtocol")}
-            hint={isNmt ? t("nmtHint") : row === null ? t("endpointProtocolHint") : undefined}
+            hint={isGoogle ? t("nmtHint") : row === null ? t("endpointProtocolHint") : undefined}
             value={row?.protocol ?? active.endpointProtocol}
             options={row ? fallbackProtocols : protocolOptions}
             disabled={settings.saving}
@@ -642,20 +644,47 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
               else if (protocol !== "google-nmt") changeEndpointProtocol(protocol);
             }}
           />
-          {!isNmt && (
+          {isGoogle && (
+            <SettingsSelect
+              label={t("model")}
+              value={row.model === "nmt" ? "nmt" : "translation-llm"}
+              options={[
+                { label: "NMT", value: "nmt" },
+                { label: "Translation LLM", value: "translation-llm" },
+              ]}
+              disabled={settings.saving}
+              onValueChange={value => {
+                if (value === "nmt") editFallback(row, { model: "nmt" });
+                else if (row.model === "nmt") editFallback(row, { model: translationLlmModel("") });
+              }}
+            />
+          )}
+          {isGoogle && row.model !== "nmt" && (
+            <SettingsInput
+              key="google-project"
+              ref={errorTarget === "project" ? invalidField : undefined}
+              label={t("googleProject")}
+              hint="Google Cloud · us-central1"
+              initialValue={row.model.split("/")[1]}
+              onChangeText={project => editFallback(row, { model: translationLlmModel(project) })}
+              disabled={settings.saving}
+            />
+          )}
+          {!isGoogle && (
             <SettingsInput
               ref={errorTarget === "url" ? invalidField : undefined}
               label={t("endpointUrl")}
-              hint={t("endpointUrlHint")}
+              hint={isChat ? "Google AI Studio · https://generativelanguage.googleapis.com/v1beta/openai/" : t("endpointUrlHint")}
               initialValue={row?.baseUrl ?? active.endpointBaseUrl}
               onChangeText={row ? baseUrl => editFallback(row, { baseUrl }) : changeBaseUrl}
               disabled={settings.saving}
             />
           )}
-          {!isNmt && (
+          {!isGoogle && (
             <SettingsInput
               ref={errorTarget === "model" ? invalidField : undefined}
               label={t("model")}
+              hint={isChat ? "Google AI Studio · gemini-3.8-flash" : undefined}
               initialValue={row?.model ?? active.endpointModel}
               onChangeText={row ? model => editFallback(row, { model }) : changeModel}
               disabled={settings.saving}
@@ -665,7 +694,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
             key={`key-${row?.keyVersion ?? active.endpointKeyVersion}`}
             ref={errorTarget === "key" ? invalidField : undefined}
             label={t("apiKey")}
-            hint={isNmt ? undefined : t("apiKeyHint")}
+            hint={isGoogle ? undefined : t("apiKeyHint")}
             initialValue={row?.apiKey ?? active.endpointApiKey}
             onChangeText={row ? apiKey => editFallback(row, { apiKey }) : changeApiKey}
             disabled={settings.saving}
