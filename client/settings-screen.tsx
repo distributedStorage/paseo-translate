@@ -16,6 +16,7 @@ import {
   BUILT_IN_TRANSLATION_PROMPT_TEMPLATE,
   MAX_FALLBACK_ENDPOINTS,
   translationLlmModel,
+  translationLlmProject,
   resolveTranslationSystemPrompt,
   translateProvidersRpc,
   translateSettings,
@@ -665,7 +666,7 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
               ref={errorTarget === "project" ? invalidField : undefined}
               label={t("googleProject")}
               hint="Google Cloud · us-central1"
-              initialValue={row.model.split("/")[1]}
+              initialValue={translationLlmProject(row.model)}
               onChangeText={project => editFallback(row, { model: translationLlmModel(project) })}
               disabled={settings.saving}
             />

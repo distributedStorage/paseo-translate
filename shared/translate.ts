@@ -106,13 +106,21 @@ export const MAX_FALLBACK_ENDPOINTS = 4;
 export const GOOGLE_NMT_URL = "https://translation.googleapis.com/language/translate/v2";
 
 // Keep the persisted google-nmt protocol and model identity for existing installs.
+const llmPrefix = "projects/";
+const llmSuffix = "/locations/us-central1/models/general/translation-llm";
+
 export function translationLlmModel(project: string): string {
-  return `projects/${project.trim()}/locations/us-central1/models/general/translation-llm`;
+  return llmPrefix + project.trim() + llmSuffix;
+}
+
+// Keep invalid draft text intact across tab switches so it can be corrected.
+export function translationLlmProject(model: string): string {
+  return model.slice(llmPrefix.length, -llmSuffix.length);
 }
 
 export function validGoogleModel(model: string): boolean {
   if (model === "nmt") return true;
-  const project = model.split("/")[1] ?? "";
+  const project = translationLlmProject(model);
   return /^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{1,20})$/.test(project) &&
     model === translationLlmModel(project);
 }

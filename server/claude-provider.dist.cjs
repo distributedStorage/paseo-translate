@@ -48474,12 +48474,17 @@ var TRANSLATION_CACHE_CHAR_CAPACITY = 4e7;
 var translateDirectionSchema = external_exports.enum(["user-to-agent", "agent-to-user"]);
 var MAX_FALLBACK_ENDPOINTS = 4;
 var GOOGLE_NMT_URL = "https://translation.googleapis.com/language/translate/v2";
+var llmPrefix = "projects/";
+var llmSuffix = "/locations/us-central1/models/general/translation-llm";
 function translationLlmModel(project) {
-  return `projects/${project.trim()}/locations/us-central1/models/general/translation-llm`;
+  return llmPrefix + project.trim() + llmSuffix;
+}
+function translationLlmProject(model) {
+  return model.slice(llmPrefix.length, -llmSuffix.length);
 }
 function validGoogleModel(model) {
   if (model === "nmt") return true;
-  const project = model.split("/")[1] ?? "";
+  const project = translationLlmProject(model);
   return /^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{1,20})$/.test(project) && model === translationLlmModel(project);
 }
 function nmtLanguage(input) {

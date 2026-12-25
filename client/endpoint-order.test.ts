@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { editRow, endpointError, endpointLabel, loadOrder, moveRow, saveOrder } from "./endpoint-order";
-import { GOOGLE_NMT_URL, translationLlmModel, translateSettings } from "../shared/translate";
+import { GOOGLE_NMT_URL, translationLlmModel, translationLlmProject, translateSettings } from "../shared/translate";
 
 const a = { baseUrl: "https://a.example", model: "m", protocol: "responses" as const, apiKey: "key-a" };
 const b = { baseUrl: GOOGLE_NMT_URL, model: "nmt", protocol: "google-nmt" as const, apiKey: "key-b" };
@@ -52,6 +52,9 @@ it("keeps the Google key across model changes but ignores stale project edits", 
   const draft = { endpointBaseUrl: a.baseUrl, endpointModel: a.model, userLanguage: "中文", agentLanguage: "en" };
   const pending = editRow(original, original, { model: translationLlmModel("") });
   expect(endpointError(pending, draft)).toBe("invalidProject");
+  const invalid = editRow(pending, pending, { model: translationLlmModel("bad/path") });
+  expect(endpointError(invalid, draft)).toBe("invalidProject");
+  expect(translationLlmProject(invalid.model)).toBe("bad/path");
   const llm = editRow(pending, pending, { model: translationLlmModel("demo-project") });
   const saved = translateSettings.schema.parse(saveOrder([llm, null]));
   const restored = loadOrder(saved)[0]!;
