@@ -582,8 +582,9 @@ export function TranslateSettingsScreen({ theme }: PluginSurfaceProps) {
             />
           </SettingsCard>
         )}
-        {test.menu(active, index)}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+        {test.menu(active, index, ready.values.endpointBaseUrl)}
+        <View onLayout={event => test.setWide(event.nativeEvent.layout.width >= 600)}
+          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
           <View accessibilityRole="tablist" style={{ maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
             {rows.map((entry, rank) => {
               const selected = rank === index;

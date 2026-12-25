@@ -40,8 +40,8 @@ import { createFileDiagnosticSink, createMemoryProbe, createStepTracer, diagnost
 import { installProcessDiagnostics } from "./server/process-diagnostics";
 import { createCpuProfileRecorder } from "./server/cpu-profile";
 import { createHeapProfileRecorder } from "./server/heap-profile";
-import { testEndpoint } from "./server/endpoint-test";
-import { endpointTestRpc } from "./shared/endpoint-test";
+import { createEndpointTests } from "./server/endpoint-test";
+import { cancelTestRpc, endpointTestRpc } from "./shared/endpoint-test";
 import { withNotificationTranslation } from "./server/notification-provider";
 import {
   assertConfigured,
@@ -255,7 +255,12 @@ export default function contribute(server: PluginServerContext) {
   });
   handleTraced(server, step, translateStreamPollRpc, createTranslateStreamPollHandler(streamManager));
   handleTraced(server, step, translateStreamCancelRpc, createTranslateStreamCancelHandler(streamManager));
-  handleTraced(server, step, endpointTestRpc, input => testEndpoint(input));
+  const tests = createEndpointTests(async () => {
+    const saved = await settingsReader.read();
+    return saved.status === "ready" ? saved.values.endpointBaseUrl : undefined;
+  });
+  handleTraced(server, step, endpointTestRpc, tests.start);
+  handleTraced(server, step, cancelTestRpc, ({ id }) => tests.stop(id));
   handleTraced(server, step, translateProvidersRpc, createProvidersHandler());
   handleTraced(server, step, promptCacheKeyStatusRpc, ({ sessionKey }) => promptCacheKeys.resolve(sessionKey));
   handleTraced(server, step, promptCacheKeySetRpc, ({ sessionKey, action }) =>

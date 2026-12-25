@@ -1,12 +1,12 @@
 import { expect, it, vi } from "vitest";
 import { endpointTestRpc } from "../shared/endpoint-test";
 import { GOOGLE_NMT_URL, translationLlmModel } from "../shared/translate";
-import { testEndpoint } from "./endpoint-test";
+import { createEndpointTests, testEndpoint } from "./endpoint-test";
 
-const endpoint = { protocol: "chat-completions", baseUrl: "http://127.0.0.1:11434/v1/", model: "demo", apiKey: "" };
+const endpoint = { protocol: "chat-completions" as const, baseUrl: "http://127.0.0.1:11434/v1/", model: "demo", apiKey: "" };
 const sample = "Check the tests.";
 const pair = { source: "en", target: "fr" };
-const input = endpointTestRpc.input.parse({ endpoint, pair, sample });
+const input = endpointTestRpc.input.parse({ id: "test", endpoint, pair, sample });
 
 it("measures the complete body, never returns provider text and never reuses a previous sample", async () => {
   const fetchFn = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
@@ -35,7 +35,7 @@ it("measures the complete body, never returns provider text and never reuses a p
 });
 
 it("uses the exact Responses model, credential and processing options without sending the display label", async () => {
-  const config = endpointTestRpc.input.parse({ pair, sample, fastMode: true, reasoningEffort: "low",
+  const config = endpointTestRpc.input.parse({ id: "test", pair, sample, fastMode: true, reasoningEffort: "low",
     endpoint: { ...endpoint, protocol: "responses", apiKey: "fixture", name: "invisible label" } });
   const send = vi.fn<typeof fetch>(async () => Response.json({
     output: [{ type: "message", content: [{ type: "output_text", text: "Vérifiez les tests." }] }],
@@ -49,7 +49,7 @@ it("uses the exact Responses model, credential and processing options without se
 });
 
 it.each(["nmt", translationLlmModel("demo-project")])("sends one plain-text Google request to %s", async model => {
-  const config = endpointTestRpc.input.parse({ pair, sample,
+  const config = endpointTestRpc.input.parse({ id: "test", pair, sample,
     endpoint: { protocol: "google-nmt", baseUrl: GOOGLE_NMT_URL, model, apiKey: "fake" } });
   const send = vi.fn<typeof fetch>(async () => Response.json({ data: { translations: [{ translatedText: "Vérifiez les tests." }] } }));
   expect(await testEndpoint(config, send)).toHaveProperty("ms");
@@ -77,4 +77,58 @@ it("rejects unsafe destinations, empty samples, excessive text and duplicate lan
     { endpoint: { ...endpoint, protocol: "google-nmt", apiKey: "fake", model: "nmt" } }]) {
     expect(endpointTestRpc.input.safeParse({ ...input, ...patch }).success).toBe(false);
   }
+});
+
+it("allows a LAN primary only at the exact saved URL, never as an added service", async () => {
+  const lan = { ...endpoint, baseUrl: "http://192.168.1.20:8080/v1" };
+  const send = vi.fn<typeof fetch>(async () => Response.json({ choices: [{ message: { content: "OK" } }] }));
+  const tests = createEndpointTests(async () => lan.baseUrl, send);
+  expect(endpointTestRpc.input.safeParse({ ...input, endpoint: lan }).success).toBe(false);
+  const saved = endpointTestRpc.input.parse({ ...input, original: true, endpoint: lan });
+  await expect(tests.start({ ...saved, endpoint: { ...lan, baseUrl: lan.baseUrl + "/other" } })).resolves.toEqual({ error: "request" });
+  expect(send).not.toHaveBeenCalled();
+  expect(await tests.start(saved)).toHaveProperty("ms");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each([302, 408, 504])("classifies HTTP %i without following or retrying", async status => {
+  const send = vi.fn<typeof fetch>(async () => new Response(null, { status }));
+  expect(await testEndpoint(input, send)).toEqual({ error: status === 302 ? "request" : "timeout", status });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("distinguishes Google quota refusal from an invalid key", async () => {
+  const config = { ...input, endpoint: { protocol: "google-nmt" as const, baseUrl: GOOGLE_NMT_URL, apiKey: "fake", model: "nmt" } };
+  const result = await testEndpoint(config, async () => Response.json({
+    error: { errors: [{ reason: "dailyLimitExceeded" }] },
+  }, { status: 403 }));
+  expect(result).toEqual({ error: "quota", status: 403 });
+});
+
+const stalled: typeof fetch = async (_, init) => new Response(new ReadableStream({
+  start(controller) {
+    init!.signal!.addEventListener("abort", () => controller.error(new Error("interrupted")));
+  },
+}) as unknown as ConstructorParameters<typeof Response>[0]);
+
+it("distinguishes a stalled 200 body from a broken connection and enforces the 20s cap", async () => {
+  vi.useFakeTimers();
+  try {
+    const result = testEndpoint({ ...input, timeoutMs: 60_000 }, stalled);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await result).toEqual({ error: "timeout" });
+    const broken = await testEndpoint(input, async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new Error("private body")); },
+    }) as unknown as ConstructorParameters<typeof Response>[0]));
+    expect(broken).toEqual({ error: "network" });
+  } finally { vi.useRealTimers(); }
+});
+
+it("Stop aborts the active request, guards duplicate IDs and releases the handle", async () => {
+  const tests = createEndpointTests(async () => undefined, stalled);
+  const result = tests.start(input);
+  await expect(tests.start(input)).resolves.toEqual({ error: "request" });
+  expect(tests.stop(input.id)).toBe(true);
+  expect(await result).toEqual({ error: "stopped" });
+  expect(tests.stop(input.id)).toBe(false);
 });
