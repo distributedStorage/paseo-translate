@@ -313,7 +313,7 @@ const zhCN: PluginDictionary = {
   endpointProtocol: "接口协议",
   endpointProtocolHint: "Responses 是现行的 OpenAI API（默认）；若网关没有 /v1/responses 路由，请切换到 Chat Completions",
   endpointFastMode: "API Fast 加速",
-  endpointFastRecommended: "API Fast 加速（推荐开启）",
+  endpointFastRecommended: "API Fast 模式 (推荐开启)",
   endpointFastModeHint: "对 API 使用 Fast 模式，价格更高但翻译速度更快。",
   protocolResponses: "Responses API",
   protocolChatCompletions: "Chat Completions",
